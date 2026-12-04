@@ -124,6 +124,11 @@ android {
 
 dependencies {
     // Compose BOM（统一管理版本）
+    // [2026-12-05 结论] 暂不升级 BOM：material3 1.5.0（M3 Expressive）的 AAR 元数据要求
+    // **AGP 9.1.0+**，本项目为 AGP 8.5.2 → 升级会引发整个工具链（AGP/Gradle/R8/DSL）大改，
+    // 属于独立的基础设施工程，不与视觉重构混做。M3 Expressive 的"弹簧动效"本质是
+    // Compose animation-core 的 spring spec 预设，现有依赖即可实现同等手感（见 theme/Motion.kt）。
+    // 待办：AGP 9.1 + BOM 2026.11.01 单独一轮升级并做全量回归。
     val composeBom = platform("androidx.compose:compose-bom:2024.09.02")
     implementation(composeBom)
     androidTestImplementation(composeBom)

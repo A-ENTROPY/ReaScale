@@ -1,10 +1,5 @@
 package io.reascale.app.ui.screen
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
-
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -30,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteForever
@@ -63,9 +59,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.reascale.app.R
@@ -93,12 +89,16 @@ private class JobGroups(
  * 3. "清空已完成" → QueueManager.clearFinished
  * 4. 单图"停止"按钮 → QueueManager.cancel(id)
  * 5. 真实 jobs StateFlow 驱动（运行/等待/完成/失败四态分组）
+ * 6. [P0 2026-12-05] 已完成卡片点击 → onOpenResult(jobId) 进入应用内「前后对比页」
+ *    （原先跳系统看图器，用户看不到"放大前后"的差异，等于白做）
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun QueueScreen(
     jobs: kotlinx.coroutines.flow.StateFlow<List<ImageJob>>,
-    onPickImages: () -> Unit
+    onPickImages: () -> Unit,
+    // [P0 2026-12-05] 打开处理结果对比页（由 ReaScaleApp 传入 navigate("result/{jobId}")）
+    onOpenResult: (String) -> Unit = {}
 ) {
     val list by jobs.collectAsStateWithLifecycle()
     val app = ReaScaleApp.get()
@@ -225,7 +225,11 @@ fun QueueScreen(
             if (done.isNotEmpty()) {
                 item { SectionHeader(stringResource(R.string.queue_completed), done.size) }
                 items(done, key = { it.id }) { j ->
-                    DoneJobCard(j, onRemove = { id -> scope.launch { app.queueManager.remove(id) } })
+                    DoneJobCard(
+                        j,
+                        onOpen = onOpenResult,
+                        onRemove = { id -> scope.launch { app.queueManager.remove(id) } }
+                    )
                 }
             }
 
@@ -455,30 +459,17 @@ private fun PendingJobCard(j: ImageJob, onRemove: (String) -> Unit) {
 }
 
 @Composable
-private fun DoneJobCard(j: ImageJob, onRemove: (String) -> Unit) {
-    val context = LocalContext.current
-    // [P0-FIX 2026-12-05] 成品可点开：outputUri 为空（老任务/未回填）时不响应点击
+private fun DoneJobCard(j: ImageJob, onOpen: (String) -> Unit, onRemove: (String) -> Unit) {
+    // [P0 2026-12-05] 成品可点开：outputUri 为空（老任务/未回填）时不响应点击
     val hasOutput = j.outputUri.isNotBlank()
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (!hasOutput) Modifier
-                else Modifier.clickable {
-                    // [P0-FIX 2026-12-05] 交给系统看图器；内容 Uri 必须带临时读权限
-                    try {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse(j.outputUri), "image/*")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                        )
-                    } catch (_: ActivityNotFoundException) {
-                        Toast.makeText(context, "未找到可打开图片的应用，可到相册查看", Toast.LENGTH_SHORT).show()
-                    } catch (_: SecurityException) {
-                        Toast.makeText(context, "未找到可打开图片的应用，可到相册查看", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                // [P0 2026-12-05] 点击进入应用内「前后对比页」（不再跳系统看图器：
+                // 看图器只能看到成品，看不到"原图 vs 成品"的放大差异）
+                else Modifier.clickable { onOpen(j.id) }
             ),
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
@@ -494,9 +485,33 @@ private fun DoneJobCard(j: ImageJob, onRemove: (String) -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 StatusDot(MaterialTheme.colorScheme.tertiary)
                 Spacer(Modifier.size(Spacing.sm))
-                Text(j.sourceDisplayName, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    j.sourceDisplayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Text("✓", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.tertiary)
+            // [P0 2026-12-05] 可点的视觉暗示：有成品 → "查看对比 ›"；无成品 → 只留完成勾
+            if (hasOutput) {
+                Text(
+                    text = "查看对比",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Icon(
+                    Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            } else {
+                Text(
+                    "✓",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
+            }
             IconButton(onClick = { onRemove(j.id) }) {
                 Icon(Icons.Outlined.Close, contentDescription = "移除", modifier = Modifier.size(18.dp))
             }

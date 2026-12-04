@@ -1,6 +1,11 @@
 package io.reascale.app.ui
 
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
@@ -13,9 +18,11 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -38,6 +45,7 @@ import io.reascale.app.ui.screen.EnginePickerScreen
 import io.reascale.app.ui.screen.HomeScreen
 import io.reascale.app.ui.screen.LogViewerScreen
 import io.reascale.app.ui.screen.QueueScreen
+import io.reascale.app.ui.screen.ResultScreen
 import io.reascale.app.ui.screen.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -115,7 +123,47 @@ fun ReaScaleApp(
                     onOpenSettings = { navController.navigate(Tab.Settings.route) }
                 )
             }
-            composable(Tab.Queue.route)    { QueueScreen(jobs = queueJobs, onPickImages = pickMore) }
+            composable(Tab.Queue.route)    {
+                QueueScreen(
+                    jobs = queueJobs,
+                    onPickImages = pickMore,
+                    // [P0 2026-12-05] 已完成卡片 → 应用内「处理结果 · 前后对比页」
+                    onOpenResult = { jobId -> navController.navigate("result/$jobId") }
+                )
+            }
+            // [P0 2026-12-05] 处理结果 · 前后对比页（评审团 P0：处理完没有任何地方能看成品对比）
+            // 只传 jobId，页面自己从 QueueManager 取快照：避免把整个 ImageJob 塞进路由参数。
+            composable(
+                route = "result/{jobId}",
+                arguments = listOf(navArgument("jobId") { type = NavType.StringType })
+            ) { entry ->
+                val jobId = entry.arguments?.getString("jobId").orEmpty()
+                val job = app.queueManager.findById(jobId)
+                if (job == null) {
+                    // 任务可能已被「清空已完成 / 清空队列」删掉：给可返回的占位文案，不要白屏
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "任务不存在或已被清理",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        TextButton(onClick = { navController.popBackStack() }) {
+                            Text("返回")
+                        }
+                    }
+                } else {
+                    ResultScreen(
+                        job = job,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
+            }
             composable(Tab.Engines.route)  {
                 EnginePickerScreen(
                     onOpenConfig = { engineId ->
