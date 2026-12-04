@@ -54,6 +54,27 @@ val DarkOnSurfaceVariant   = Color(0xFFC4C6D0)
 val DarkOutline            = Color(0xFF8E9099)
 val DarkOutlineVariant     = Color(0xFF44474F)
 
+// === 语义状态色 ===
+// [2026-12-05] Material 3 的 ColorScheme 没有 success/warning 角色，导致队列页把
+// tertiary(橙) 当作"完成"色使用（评审 E2 指出：成功/进行中/失败 三者语义混乱）。
+// 这里补一组独立的语义色，由 ui/components/AppComponents.kt 的 statusColors() 按明暗自动选取。
+val LightSuccess             = Color(0xFF1B7F3B)
+val LightOnSuccess           = Color(0xFFFFFFFF)
+val LightSuccessContainer    = Color(0xFFC4F0D0)
+val LightOnSuccessContainer  = Color(0xFF00210E)
+val LightWarning             = Color(0xFF8A5300)
+val LightWarningContainer    = Color(0xFFFFDDB3)
+val LightOnWarningContainer  = Color(0xFF2B1700)
+
+val DarkSuccess              = Color(0xFF86DB9E)
+val DarkOnSuccess            = Color(0xFF00391A)
+val DarkSuccessContainer     = Color(0xFF00522A)
+val DarkOnSuccessContainer   = Color(0xFFA2F6B8)
+val DarkWarning              = Color(0xFFFFB95C)
+val DarkOnWarning            = Color(0xFF482900)
+val DarkWarningContainer     = Color(0xFF6A3C00)
+val DarkOnWarningContainer   = Color(0xFFFFDDB3)
+
 // === AMOLED 纯黑 === Design.md §30.2.2 强调：省电 + 凸显原图
 // 关键：surface/background/surfaceContainer* 全部 = #000000，
 // 卡片用 surfaceContainerHigh（极深灰 #0A0A0B）做层次

@@ -1,50 +1,44 @@
 package io.reascale.app.ui.screen
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteForever
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -58,16 +52,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.reascale.app.R
 import io.reascale.app.ReaScaleApp
 import io.reascale.app.data.ImageJob
 import io.reascale.app.data.JobStatus
+import io.reascale.app.ui.components.AppDivider
+import io.reascale.app.ui.components.AppProgressBar
+import io.reascale.app.ui.components.EmptyState
+import io.reascale.app.ui.components.JobStatusPill
+import io.reascale.app.ui.components.ReaScaleCard
+import io.reascale.app.ui.components.SectionHeader
+import io.reascale.app.ui.components.StatusPill
+import io.reascale.app.ui.components.successColor
+import io.reascale.app.ui.theme.ReaScaleMotion
+import io.reascale.app.ui.theme.Sizes
 import io.reascale.app.ui.theme.Spacing
 import kotlinx.coroutines.launch
 
@@ -91,6 +95,13 @@ private class JobGroups(
  * 5. 真实 jobs StateFlow 驱动（运行/等待/完成/失败四态分组）
  * 6. [P0 2026-12-05] 已完成卡片点击 → onOpenResult(jobId) 进入应用内「前后对比页」
  *    （原先跳系统看图器，用户看不到"放大前后"的差异，等于白做）
+ *
+ * [DS 2026-12-05] 设计系统迁移（本轮）：
+ * 7. 手搓 Card(...) 全替换为 components.ReaScaleCard
+ * 8. "颜色圆点 / emoji / 纯文字"状态 → components.JobStatusPill（颜色 + 文案双表达）
+ * 9. 私有 SectionHeader(title, count) → components.SectionHeader（数量走 subtitle）
+ * 10. emoji 图标（📥 ✓ 等）→ Material Icons；进度条 → AppProgressBar；分隔线 → AppDivider
+ * 业务逻辑、进度分母、二次确认、点击进对比页全部保持原样。
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -138,7 +149,11 @@ fun QueueScreen(
                 ),
                 actions = {
                     IconButton(onClick = onPickImages) {
-                        Icon(Icons.Outlined.Add, contentDescription = stringResource(R.string.queue_new))
+                        Icon(
+                            Icons.Outlined.Add,
+                            // [DS 2026-12-05] 原来直接拿 queue_new（"+ 新建批处理"，带 + 号）当读屏文案
+                            contentDescription = "新建批处理"
+                        )
                     }
                 }
             )
@@ -146,13 +161,23 @@ fun QueueScreen(
         containerColor = MaterialTheme.colorScheme.background
     ) { inner ->
         if (list.isEmpty()) {
-            EmptyQueue(
+            // [DS 2026-12-05] 私有 EmptyQueue（emoji 📥 + 三行文字 + 按钮）→ 统一 EmptyState
+            // 按钮语义不变：仍然触发 onPickImages
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(inner)
-                    .padding(Spacing.lg),
-                onPickImages = onPickImages
-            )
+                    .padding(horizontal = Spacing.md),
+                contentAlignment = Alignment.Center
+            ) {
+                EmptyState(
+                    icon = Icons.Outlined.Inbox,
+                    title = stringResource(R.string.queue_empty),
+                    description = stringResource(R.string.queue_empty_subtitle),
+                    actionLabel = "新建批处理",
+                    onAction = onPickImages
+                )
+            }
             return@Scaffold
         }
 
@@ -203,7 +228,13 @@ fun QueueScreen(
             }
 
             if (running.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.queue_running), running.size) }
+                // [DS 2026-12-05] 数量从 "(N)" 右对齐文字 → SectionHeader 的 subtitle
+                item {
+                    SectionHeader(
+                        title = stringResource(R.string.queue_running),
+                        subtitle = "${running.size} 项"
+                    )
+                }
                 items(running, key = { it.id }) { j ->
                     RunningJobCard(
                         j,
@@ -214,7 +245,12 @@ fun QueueScreen(
             }
 
             if (pending.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.queue_pending), pending.size) }
+                item {
+                    SectionHeader(
+                        title = stringResource(R.string.queue_pending),
+                        subtitle = "${pending.size} 项"
+                    )
+                }
                 // [UX-FIX 2026-08-29] 全量渲染：有多少显示多少（LazyColumn 惰性组合，
                 // 只布局可见项；万项列表实际成本 = 可见项，与折叠渲染无异）
                 items(pending, key = { it.id }) { j ->
@@ -223,7 +259,12 @@ fun QueueScreen(
             }
 
             if (done.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.queue_completed), done.size) }
+                item {
+                    SectionHeader(
+                        title = stringResource(R.string.queue_completed),
+                        subtitle = "${done.size} 项"
+                    )
+                }
                 items(done, key = { it.id }) { j ->
                     DoneJobCard(
                         j,
@@ -234,7 +275,12 @@ fun QueueScreen(
             }
 
             if (failed.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.queue_failed), failed.size) }
+                item {
+                    SectionHeader(
+                        title = stringResource(R.string.queue_failed),
+                        subtitle = "${failed.size} 项"
+                    )
+                }
                 items(failed, key = { it.id }) { j ->
                     FailedJobCard(
                         j,
@@ -280,290 +326,262 @@ fun QueueScreen(
     }
 }
 
+/**
+ * [DS 2026-12-05] 列表项尺寸变化的统一动效（spatial 弹簧，见 ReaScaleMotion）。
+ * 仅在既有 item 内部做尺寸过渡，不引入 LazyList 不支持的 UI 动画 API。
+ */
+private fun Modifier.jobCardAnimation(): Modifier =
+    animateContentSize(animationSpec = ReaScaleMotion.spatialDefault<IntSize>())
+
+/**
+ * 队列总览卡：总数 / 运行 / 等待 + 总进度
+ */
 @Composable
-private fun EmptyQueue(modifier: Modifier, onPickImages: () -> Unit) {
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text("📥", style = MaterialTheme.typography.displayLarge)
-        Spacer(Modifier.height(Spacing.md))
-        Text(
-            text = stringResource(R.string.queue_empty),
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+private fun QueueSummaryCard(total: Int, running: Int, pending: Int, done: Int) {
+    // [DS 2026-12-05] 手搓 Card → ReaScaleCard（内边距同为 Spacing.md）
+    ReaScaleCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "总进度",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "$done / $total",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            // [DS 2026-12-05] 手搓 Surface(primaryContainer) 里塞两行小字 → 统一状态胶囊
+            // （颜色 + 文案双表达，和列表里的 JobStatusPill 语言一致）
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+            ) {
+                StatusPill(
+                    text = "运行 $running",
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                StatusPill(
+                    text = "等待 $pending",
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Spacer(Modifier.height(Spacing.sm))
+        // [DS 2026-12-05] 分隔线统一走 AppDivider（不再裸画 1dp Box / HorizontalDivider）
+        AppDivider()
+        Spacer(Modifier.height(Spacing.sm))
+        // [P1-4 2026-12-05] 分母为 0 时进度取 0，否则钳到 0..1（total 已排除取消项）
+        val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+        AppProgressBar(progress = fraction)
+    }
+}
+
+/**
+ * 运行中任务：状态胶囊 + 实时进度
+ */
+@Composable
+private fun RunningJobCard(j: ImageJob, onCancel: (String) -> Unit, onRemove: (String) -> Unit) {
+    ReaScaleCard(modifier = Modifier.jobCardAnimation()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+        ) {
+            // [DS 2026-12-05] 颜色圆点 → JobStatusPill（"处理中" 文案 + 语义色）
+            JobStatusPill(j.status)
+            Text(
+                text = j.sourceDisplayName,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = { onCancel(j.id) }) {
+                Icon(
+                    Icons.Outlined.Stop,
+                    contentDescription = "停止",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
+            }
+            IconButton(onClick = { onRemove(j.id) }) {
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = "移除",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
+            }
+        }
+        Spacer(Modifier.height(Spacing.xs))
+        // [DS 2026-12-05] LinearProgressIndicator + height(4.dp) → AppProgressBar（统一 6dp 高度）
+        AppProgressBar(progress = j.progress)
         Spacer(Modifier.height(Spacing.xs))
         Text(
-            text = stringResource(R.string.queue_empty_subtitle),
+            text = "${j.sourceWidth}×${j.sourceHeight} · ${j.upscalePlan.targetScale}× · ${(j.progress * 100).toInt()}%",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(Modifier.height(Spacing.lg))
-        FilledTonalButton(onClick = onPickImages) {
-            Icon(Icons.Outlined.Add, contentDescription = null)
-            Spacer(Modifier.size(Spacing.sm))
-            Text(stringResource(R.string.queue_new))
-        }
     }
 }
 
-@Composable
-private fun QueueSummaryCard(total: Int, running: Int, pending: Int, done: Int) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
-        Column(modifier = Modifier.padding(Spacing.md)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "总进度",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$done / $total",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalAlignment = Alignment.End
-                    ) {
-                        Text("运行 $running", style = MaterialTheme.typography.labelSmall)
-                        Text("等待 $pending", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-            Spacer(Modifier.height(Spacing.sm))
-            // [P1-4 2026-12-05] 分母为 0 时进度取 0，否则钳到 0..1（total 已排除取消项）
-            val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-            LinearProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(MaterialTheme.shapes.small)
-            )
-        }
-    }
-}
-
-@Composable
-private fun SectionHeader(title: String, count: Int) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = Spacing.sm, bottom = Spacing.xs),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Text("($count)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun RunningJobCard(j: ImageJob, onCancel: (String) -> Unit, onRemove: (String) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
-        Column(modifier = Modifier.padding(Spacing.md)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    StatusDot(MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.size(Spacing.sm))
-                    Text(
-                        text = j.sourceDisplayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                IconButton(onClick = { onCancel(j.id) }) {
-                    Icon(Icons.Outlined.Stop, contentDescription = "停止")
-                }
-                IconButton(onClick = { onRemove(j.id) }) {
-                    Icon(Icons.Outlined.Close, contentDescription = "移除")
-                }
-            }
-            Spacer(Modifier.height(Spacing.xs))
-            LinearProgressIndicator(
-                progress = { j.progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(MaterialTheme.shapes.small)
-            )
-            Spacer(Modifier.height(Spacing.xs))
-            Text(
-                text = "${j.sourceWidth}×${j.sourceHeight} · ${j.upscalePlan.targetScale}× · ${(j.progress * 100).toInt()}%",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
+/**
+ * 待处理任务
+ */
 @Composable
 private fun PendingJobCard(j: ImageJob, onRemove: (String) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
+    ReaScaleCard(modifier = Modifier.jobCardAnimation()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(Spacing.md),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                StatusDot(MaterialTheme.colorScheme.outline)
-                Spacer(Modifier.size(Spacing.sm))
-                Text(j.sourceDisplayName, style = MaterialTheme.typography.bodyMedium)
-            }
+            // [DS 2026-12-05] 灰点 + 右侧"等待中"小字 → JobStatusPill（同一信息只表达一次）
+            JobStatusPill(j.status)
             Text(
-                stringResource(R.string.queue_waiting),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = j.sourceDisplayName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             IconButton(onClick = { onRemove(j.id) }) {
-                Icon(Icons.Outlined.Close, contentDescription = "移除", modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = "移除",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
             }
         }
     }
 }
 
+/**
+ * 已完成任务（可点击进入前后对比页）
+ */
 @Composable
 private fun DoneJobCard(j: ImageJob, onOpen: (String) -> Unit, onRemove: (String) -> Unit) {
-    // [P0 2026-12-05] 成品可点开：outputUri 为空（老任务/未回填）时不响应点击
-    val hasOutput = j.outputUri.isNotBlank()
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (!hasOutput) Modifier
-                // [P0 2026-12-05] 点击进入应用内「前后对比页」（不再跳系统看图器：
-                // 看图器只能看到成品，看不到"原图 vs 成品"的放大差异）
-                else Modifier.clickable { onOpen(j.id) }
-            ),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
+    // [P0 2026-12-05] 成品可点开：outputUri 为空（老任务/未回填）时不响应点击；
+    // id 为空时也无法拼出 result/{jobId} 路由，同样降级为不可点（避免 navigate 抛异常）
+    val hasOutput = j.outputUri.isNotBlank() && j.id.isNotBlank()
+    // [P0 2026-12-05] 点击进入应用内「前后对比页」（不再跳系统看图器：
+    // 看图器只能看到成品，看不到"原图 vs 成品"的放大差异）
+    val openResult: () -> Unit = { onOpen(j.id) }
+    // [DS 2026-12-05] 手搓 Card + Modifier.clickable → ReaScaleCard(onClick)；
+    // 无成品时传 null，卡片退回不可点（与原实现语义完全一致）
+    val cardClick: (() -> Unit)? = if (hasOutput) openResult else null
+    ReaScaleCard(modifier = Modifier.jobCardAnimation(), onClick = cardClick) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(Spacing.md),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                StatusDot(MaterialTheme.colorScheme.tertiary)
-                Spacer(Modifier.size(Spacing.sm))
-                Text(
-                    j.sourceDisplayName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            // [P0 2026-12-05] 可点的视觉暗示：有成品 → "查看对比 ›"；无成品 → 只留完成勾
+            JobStatusPill(j.status)
+            Text(
+                text = j.sourceDisplayName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            // [P0 2026-12-05] 可点的视觉暗示：有成品 → "查看对比 ›"；无成品 → 完成勾
             if (hasOutput) {
                 Text(
                     text = "查看对比",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1
                 )
                 Icon(
                     Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(Sizes.IconSmall)
                 )
             } else {
-                Text(
-                    "✓",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.tertiary
+                // [DS 2026-12-05] 原来用字符 "✓" 冒充图标 → Material 图标（装饰性，状态已有胶囊表达）
+                Icon(
+                    Icons.Outlined.Check,
+                    contentDescription = null,
+                    tint = successColor(),
+                    modifier = Modifier.size(Sizes.IconRegular)
                 )
             }
             IconButton(onClick = { onRemove(j.id) }) {
-                Icon(Icons.Outlined.Close, contentDescription = "移除", modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = "移除",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
             }
         }
     }
 }
 
+/**
+ * 失败 / 取消 / 重试等待任务
+ */
 @Composable
 private fun FailedJobCard(j: ImageJob, onRetry: (String) -> Unit, onRemove: (String) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    // [DS 2026-12-05] 保留原视觉：淡 errorContainer 底（容器色由 ReaScaleCard 参数传入，不再手搓 Card）
+    ReaScaleCard(
+        modifier = Modifier.jobCardAnimation(),
+        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(Spacing.md),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            StatusDot(MaterialTheme.colorScheme.error)
-            Spacer(Modifier.size(Spacing.sm))
+            // [DS 2026-12-05] 红点 → JobStatusPill（失败/已取消/重试等待 各自有色有字）
+            JobStatusPill(j.status)
             Column(modifier = Modifier.weight(1f)) {
-                Text(j.sourceDisplayName, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = j.sourceDisplayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 if (j.lastError.isNotBlank()) {
                     Text(
-                        j.lastError.take(50),
+                        text = j.lastError.take(50),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
             IconButton(onClick = { onRetry(j.id) }) {
-                Icon(Icons.Outlined.Refresh, contentDescription = "重试", modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Outlined.Refresh,
+                    contentDescription = "重试",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
             }
             IconButton(onClick = { onRemove(j.id) }) {
-                Icon(Icons.Outlined.Close, contentDescription = "移除", modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = "移除",
+                    modifier = Modifier.size(Sizes.IconRegular)
+                )
             }
         }
     }
 }
 
-@Composable
-private fun StatusDot(color: androidx.compose.ui.graphics.Color) {
-    Surface(
-        shape = CircleShape,
-        color = color,
-        modifier = Modifier.size(8.dp)
-    ) {}
-}
-
+/**
+ * 全局操作：暂停/开始 + 清空已完成 + 清空队列
+ */
 @Composable
 private fun GlobalActions(
     canPause: Boolean,
@@ -573,29 +591,60 @@ private fun GlobalActions(
     onClear: () -> Unit,
     onClearAll: () -> Unit
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm), modifier = Modifier.fillMaxWidth()) {
-        if (canPause) {
-            FilledTonalButton(onClick = onPause, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Outlined.Pause, contentDescription = null)
-                Spacer(Modifier.size(Spacing.xs))
-                Text(stringResource(R.string.queue_pause_all), style = MaterialTheme.typography.labelSmall)
+    // [DS 2026-12-05] 原来 4 个按钮挤在一行（360dp 上"图标 24dp + 中文标签"必然溢出/换行）；
+    // 拆成「运行控制 + 清空已完成」一行、「清空队列」（破坏性操作）单独一行。
+    // 回调与启用条件完全不变，只改排布。
+    //
+    // 注：strings.xml 的 queue_pause_all / queue_clear_done 里带 emoji（⏸ / 🗑），
+    // 本轮禁止改 strings.xml，因此这里先用无 emoji 的字面文案 + Material 图标；
+    // 待 lead 清理字符串后可直接换回 stringResource。
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+        ) {
+            if (canPause) {
+                FilledTonalButton(onClick = onPause, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        Icons.Outlined.Pause,
+                        contentDescription = null,
+                        modifier = Modifier.size(Sizes.IconSmall)
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    Text("全部暂停", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            } else if (canStart) {
+                FilledTonalButton(onClick = onStart, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        Icons.Outlined.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(Sizes.IconSmall)
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    Text("全部开始", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
             }
-        } else if (canStart) {
-            FilledTonalButton(onClick = onStart, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Outlined.PlayArrow, contentDescription = null)
+            FilledTonalButton(onClick = onClear, modifier = Modifier.weight(1f)) {
+                Icon(
+                    Icons.Outlined.DeleteSweep,
+                    contentDescription = null,
+                    modifier = Modifier.size(Sizes.IconSmall)
+                )
                 Spacer(Modifier.size(Spacing.xs))
-                Text("全部开始", style = MaterialTheme.typography.labelSmall)
+                Text("清空已完成", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
         }
-        FilledTonalButton(onClick = onClear, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Outlined.DeleteSweep, contentDescription = null)
+        FilledTonalButton(onClick = onClearAll, modifier = Modifier.fillMaxWidth()) {
+            Icon(
+                Icons.Outlined.DeleteForever,
+                contentDescription = null,
+                modifier = Modifier.size(Sizes.IconSmall)
+            )
             Spacer(Modifier.size(Spacing.xs))
-            Text(stringResource(R.string.queue_clear_done), style = MaterialTheme.typography.labelSmall)
-        }
-        FilledTonalButton(onClick = onClearAll, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Outlined.DeleteForever, contentDescription = null)
-            Spacer(Modifier.size(Spacing.xs))
-            Text("清空队列", style = MaterialTheme.typography.labelSmall)
+            Text("清空队列", style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
     }
 }
@@ -632,7 +681,8 @@ private fun FastScrollBar(listState: androidx.compose.foundation.lazy.LazyListSt
                     }
             ) {
                 // 轨道
-                drawRoundRect(color = barColor, cornerRadius = androidx.compose.ui.geometry.CornerRadius(4.dp.toPx()))
+                // [DS 2026-12-05] 硬编码 4.dp 圆角 → 圆角令牌（数值相同）
+                drawRoundRect(color = barColor, cornerRadius = androidx.compose.ui.geometry.CornerRadius(Sizes.RadiusChip.toPx()))
                 // thumb：跟随当前首项位置
                 val ratio = if (contentH > barH) {
                     (listState.firstVisibleItemIndex.toFloat() + listState.firstVisibleItemScrollOffset / itemH) / totalItems
@@ -642,7 +692,7 @@ private fun FastScrollBar(listState: androidx.compose.foundation.lazy.LazyListSt
                     color = thumbColor,
                     topLeft = androidx.compose.ui.geometry.Offset(0f, y),
                     size = androidx.compose.ui.geometry.Size(size.width, thumbH),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4.dp.toPx())
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(Sizes.RadiusChip.toPx())
                 )
             }
         }

@@ -21,9 +21,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Memory
@@ -31,15 +31,9 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QueuePlayNext
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +56,14 @@ import io.reascale.app.R
 import io.reascale.app.ReaScaleApp
 import io.reascale.app.data.ImageJob
 import io.reascale.app.data.JobStatus
+import io.reascale.app.ui.components.AppProgressBar
+import io.reascale.app.ui.components.EmptyState
+import io.reascale.app.ui.components.ReaScaleCard
+import io.reascale.app.ui.components.SectionHeader
+import io.reascale.app.ui.components.StatusPill
+import io.reascale.app.ui.components.jobStatusVisual
+import io.reascale.app.ui.components.successColor
+import io.reascale.app.ui.theme.Sizes
 import io.reascale.app.ui.theme.Spacing
 
 /**
@@ -73,7 +75,16 @@ import io.reascale.app.ui.theme.Spacing
  * 2. 顶部品牌横幅（渐变 + Logo + tagline）
  * 3. 大按钮 + 阴影 + 渐变背景（主操作）
  * 4. 队列进度卡 = 圆角卡 + 渐变背景
- * 5. 快捷操作用 ElevatedButton 而非裸 ListItem
+ * 5. 快捷操作用统一卡片而非裸 ListItem
+ *
+ * [DS 2026-12-05] 设计系统迁移（本轮）：
+ * 6. 删除本文件私有的 SectionTitle → 统一用 components.SectionHeader
+ * 7. 手搓 Card(shape=..., colors=CardDefaults...) → components.ReaScaleCard
+ * 8. 手搓 Surface(surfaceContainer, tonalElevation=1.dp) 快捷按钮 → ReaScaleCard(onClick=...)
+ * 9. LinearProgressIndicator + 6dp 硬编码高度 + RoundedCornerShape(3.dp) → AppProgressBar
+ * 10. 硬编码圆角（24/12/8/3dp）→ MaterialTheme.shapes.*；图标尺寸 → Sizes.Icon*
+ * 11. jobs 为空时不再"整段消失"，改用 EmptyState 给出下一步动作
+ * 业务逻辑、状态流与事件语义一律未改动。
  */
 @Composable
 fun HomeScreen(
@@ -131,8 +142,19 @@ fun HomeScreen(
         }
 
         // 最近
-        if (jobs.isNotEmpty()) {
-            SectionTitle(stringResource(R.string.home_recent))
+        // [DS 2026-12-05] 手搓 SectionTitle → 统一 SectionHeader
+        SectionHeader(title = stringResource(R.string.home_recent))
+        // [DS 2026-12-05] 队列为空时，"最近"原先整段消失（首页留下一块空洞）。
+        // 现在用统一 EmptyState 给出「下一步做什么」，而不是死路。
+        if (jobs.isEmpty()) {
+            EmptyState(
+                icon = Icons.Outlined.PhotoLibrary,
+                title = stringResource(R.string.home_no_recent),
+                description = "选择一张模糊照片，几秒后就能看到清晰版",
+                actionLabel = "选择图片",
+                onAction = onPickImages
+            )
+        } else {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 contentPadding = PaddingValues(vertical = Spacing.xs)
@@ -146,7 +168,7 @@ fun HomeScreen(
         }
 
         // 快捷操作
-        SectionTitle(stringResource(R.string.home_quick_actions))
+        SectionHeader(title = stringResource(R.string.home_quick_actions))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
@@ -184,7 +206,8 @@ fun HomeScreen(
 @Composable
 private fun BrandHero(pendingCount: Int, totalCount: Int) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        // [DS 2026-12-05] 硬编码 RoundedCornerShape(24.dp) → 形状令牌
+        shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.primaryContainer,
         tonalElevation = 3.dp
@@ -206,14 +229,14 @@ private fun BrandHero(pendingCount: Int, totalCount: Int) {
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
-                    modifier = Modifier.size(56.dp)
+                    modifier = Modifier.size(Sizes.Thumb)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             Icons.Outlined.AutoAwesome,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(Sizes.IconLarge)
                         )
                     }
                 }
@@ -232,18 +255,12 @@ private fun BrandHero(pendingCount: Int, totalCount: Int) {
                     )
                 }
                 if (pendingCount > 0 || totalCount > 0) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
-                    ) {
-                        Text(
-                            text = "$totalCount",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
+                    // [DS 2026-12-05] 手搓 Surface(RoundedCornerShape(12.dp)) 徽章 → 统一 StatusPill
+                    StatusPill(
+                        text = "$totalCount",
+                        containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f),
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
                 }
             }
         }
@@ -252,6 +269,7 @@ private fun BrandHero(pendingCount: Int, totalCount: Int) {
 
 /**
  * 主操作按钮：渐变 + 阴影 + 大图标
+ * （主 CTA 保持"高对比渐变"这一品牌特征，不属于要收敛的通用卡片样式）
  */
 @Composable
 private fun PrimaryActionButton(
@@ -284,14 +302,15 @@ private fun PrimaryActionButton(
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
-                modifier = Modifier.size(48.dp)
+                // [DS 2026-12-05] 48dp = Sizes.MinTouch（正好是无障碍最小触控尺寸）
+                modifier = Modifier.size(Sizes.MinTouch)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Outlined.PhotoLibrary,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(Sizes.IconMedium)
                     )
                 }
             }
@@ -309,17 +328,19 @@ private fun PrimaryActionButton(
                     color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
                 )
             }
-            Text(
-                text = "›",
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
+            // [DS 2026-12-05] 原来用字符 "›" 冒充图标 → 换成 Material 图标（AutoMirrored，支持 RTL）
+            Icon(
+                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f),
+                modifier = Modifier.size(Sizes.IconMedium)
             )
         }
     }
 }
 
 /**
- * 队列进度卡：圆角 + 渐变背景 + 进度条
+ * 队列进度卡：完成比例 + 一键开始
  */
 @Composable
 private fun QueueProgressCard(
@@ -329,67 +350,60 @@ private fun QueueProgressCard(
     pending: Int,
     onStartProcessing: () -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
-        Column(modifier = Modifier.padding(Spacing.md)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        // [P0-FIX 2026-12-05] 真实三态：真在跑 / 只排队 / 空闲（原先排队也叫"运行中"）
-                        text = when {
-                            running > 0 -> "正在处理"
-                            pending > 0 -> "$pending 项等待开始"
-                            else -> stringResource(R.string.queue_idle)
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$completed / $total",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Text(
-                        text = "${(completed.toFloat() / total.coerceAtLeast(1) * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
+    // [DS 2026-12-05] 手搓 Card(shape/colors/elevation) → ReaScaleCard（内边距同为 Spacing.md）
+    ReaScaleCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    // [P0-FIX 2026-12-05] 真实三态：真在跑 / 只排队 / 空闲（原先排队也叫"运行中"）
+                    text = when {
+                        running > 0 -> "正在处理"
+                        pending > 0 -> "$pending 项等待开始"
+                        else -> stringResource(R.string.queue_idle)
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "$completed / $total",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
+            Surface(
+                // [DS 2026-12-05] 硬编码 RoundedCornerShape(12.dp) → 形状令牌
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Text(
+                    text = "${(completed.toFloat() / total.coerceAtLeast(1) * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+                )
+            }
+        }
+        Spacer(Modifier.height(Spacing.sm))
+        // [DS 2026-12-05] LinearProgressIndicator + height(6.dp) + clip(RoundedCornerShape(3.dp))
+        // → AppProgressBar（高度/圆角/缓动都由组件与令牌决定）
+        AppProgressBar(progress = completed.toFloat() / total.coerceAtLeast(1))
+        // [P0-FIX 2026-12-05] 只有排队、没有在跑 → 给一个"开始处理"主按钮（原先只能干等）
+        if (running == 0 && pending > 0) {
             Spacer(Modifier.height(Spacing.sm))
-            LinearProgressIndicator(
-                progress = { completed.toFloat() / total.coerceAtLeast(1) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp)),
-            )
-            // [P0-FIX 2026-12-05] 只有排队、没有在跑 → 给一个"开始处理"主按钮（原先只能干等）
-            if (running == 0 && pending > 0) {
-                Spacer(Modifier.height(Spacing.sm))
-                FilledTonalButton(onClick = onStartProcessing, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Outlined.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(Spacing.xs))
-                    Text("开始处理", style = MaterialTheme.typography.labelLarge)
-                }
+            FilledTonalButton(onClick = onStartProcessing, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    Icons.Outlined.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(Sizes.IconMedium)
+                )
+                Spacer(Modifier.width(Spacing.xs))
+                Text("开始处理", style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -400,25 +414,30 @@ private fun QueueProgressCard(
  */
 @Composable
 private fun RecentThumbnail(job: ImageJob, onClick: () -> Unit) {
+    // [DS 2026-12-05] "完成"改用语义 successColor（原先借用 tertiary 橙色，语义错配）
     val color = when (job.status) {
-        JobStatus.COMPLETED -> MaterialTheme.colorScheme.tertiary
+        JobStatus.COMPLETED -> successColor()
         JobStatus.RUNNING -> MaterialTheme.colorScheme.primary
         JobStatus.FAILED, JobStatus.CANCELLED -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.outline
     }
+    // [DS 2026-12-05] 状态不再只靠颜色传达：状态文案并入可访问描述（色盲 / TalkBack 都可用）
+    val statusLabel = jobStatusVisual(job.status).third
     // [P0-FIX 2026-12-05] 原实现只画 name.take(6) 文字 + 色点（假缩略图）；
     // 现用 Coil3 加载 sourceUri 真图，加载失败显示 BrokenImage 图标占位
     var loadFailed by remember(job.id) { mutableStateOf(false) }
     Box(
         modifier = Modifier
-            .size(80.dp)
-            .clip(RoundedCornerShape(8.dp))
+            // [DS 2026-12-05] 硬编码 size(80.dp)/RoundedCornerShape(8.dp) → Sizes.ThumbLarge / shapes.small
+            // （80dp ≥ MinTouch，点击目标达标）
+            .size(Sizes.ThumbLarge)
+            .clip(MaterialTheme.shapes.small)
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .clickable(onClick = onClick)
     ) {
         AsyncImage(
             model = job.sourceUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) },
-            contentDescription = job.sourceDisplayName,
+            contentDescription = "${job.sourceDisplayName}，$statusLabel",
             contentScale = ContentScale.Crop,
             onError = { loadFailed = true },
             modifier = Modifier.fillMaxSize()
@@ -428,7 +447,7 @@ private fun RecentThumbnail(job: ImageJob, onClick: () -> Unit) {
                 Icons.Outlined.BrokenImage,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.error,
-                modifier = Modifier.align(Alignment.Center).size(28.dp)
+                modifier = Modifier.align(Alignment.Center).size(Sizes.IconMedium)
             )
         }
         // 状态角标（右下角，描边保证压在图上也看得清）
@@ -437,15 +456,15 @@ private fun RecentThumbnail(job: ImageJob, onClick: () -> Unit) {
             color = color,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(5.dp)
-                .size(10.dp)
+                .padding(Spacing.xs)
+                .size(Sizes.Dot)
                 .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape)
         ) {}
     }
 }
 
 /**
- * 快捷操作按钮：圆角 + 描边 + 居中图标文字
+ * 快捷操作按钮：统一可点击卡片（图标 + 文案居中）
  */
 @Composable
 private fun QuickAction(
@@ -454,24 +473,23 @@ private fun QuickAction(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 1.dp,
-        modifier = modifier
-            .clickable(onClick = onClick)
+    // [DS 2026-12-05] 手搓 Surface(surfaceContainer, tonalElevation=1.dp) + clickable
+    // → ReaScaleCard(onClick=...)（水波纹、圆角、相机语义都交给设计系统）
+    ReaScaleCard(
+        modifier = modifier,
+        onClick = onClick,
+        contentPadding = PaddingValues(vertical = Spacing.md, horizontal = Spacing.xs)
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = Spacing.md, horizontal = Spacing.xs),
+            modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Icon(
                 icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp)
+                // [DS 2026-12-05] 原 28dp → Sizes.IconMedium（图标只允许四档）
+                modifier = Modifier.size(Sizes.IconMedium)
             )
             Spacer(Modifier.height(Spacing.xs))
             Text(
@@ -482,16 +500,3 @@ private fun QuickAction(
         }
     }
 }
-
-/** 段落标题 */
-@Composable
-private fun SectionTitle(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.titleMedium,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = Spacing.xs, top = Spacing.sm)
-    )
-}
-
-/** 段落标题（已在上方定义） */
