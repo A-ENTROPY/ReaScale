@@ -60,7 +60,11 @@ private enum class Tab(
 
 @Composable
 fun ReaScaleApp(
-    pickImages: () -> Unit
+    pickImages: () -> Unit,
+    // [P0-B-fix 2026-12-05] 次级导入入口：首屏主 CTA 直达系统相册，
+    // 批量场景（扫描文件夹 / 第三方文件管理器）挂到队列页「+ 新建批处理」，
+    // 避免删掉三来源弹窗后"扫描文件夹"这个核心批量能力变成不可达的死代码。
+    pickMore: () -> Unit = pickImages
 ) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
@@ -111,7 +115,7 @@ fun ReaScaleApp(
                     onOpenSettings = { navController.navigate(Tab.Settings.route) }
                 )
             }
-            composable(Tab.Queue.route)    { QueueScreen(jobs = queueJobs, onPickImages = pickImages) }
+            composable(Tab.Queue.route)    { QueueScreen(jobs = queueJobs, onPickImages = pickMore) }
             composable(Tab.Engines.route)  {
                 EnginePickerScreen(
                     onOpenConfig = { engineId ->
@@ -199,6 +203,28 @@ fun handlePickedImages(
                 }
                 if (batch.isNotEmpty()) {
                     app.queueManager.enqueueAll(batch.toList())
+                }
+
+                // [P0-A 2026-12-05] 漏斗断裂修复：入队成功后自动开始处理 + 给用户可见反馈。
+                // 原实现只 enqueueAll：既不打开 processingEnabled（默认 false），也不启动调度，
+                // 用户必须自己切到"队列"页再点"全部开始" → 选完图"毫无反应"。
+                if (uris.isNotEmpty()) {
+                    // ① 打开处理开关（Application 门控：QueueScreen / QueueResumeWorker 共用同一开关）
+                    runCatching { app.setProcessingEnabled(true) }
+                        .onFailure { android.util.Log.e("handlePickedImages", "setProcessingEnabled failed", it) }
+                    // ② 切主线程启动调度（start() 幂等，重复调用安全）
+                    withContext(Dispatchers.Main) {
+                        runCatching { app.queueRunner.start() }
+                            .onFailure { android.util.Log.e("handlePickedImages", "queueRunner.start failed", it) }
+                        // ③ 用户可见反馈（Toast 必须在有 Looper 的线程）
+                        runCatching {
+                            android.widget.Toast.makeText(
+                                context.applicationContext,
+                                "已加入 ${uris.size} 张，正在处理",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 android.util.Log.e("handlePickedImages", "batch failed", t)

@@ -1,12 +1,24 @@
 // ReaScale app module
 // NCNN Vulkan 集成（复刻参考 app 架构）
 
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+// [P0-FIX 2026-12-05] 签名口令不再入库：优先环境变量，其次 local.properties（已 gitignore）。
+// 两者都缺失时回退空串 → release 签名会失败，而不是悄悄沿用仓库里的明文口令。
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun signingSecret(envKey: String, propKey: String): String =
+    (System.getenv(envKey) ?: keystoreProps.getProperty(propKey) ?: "").trim()
 
 android {
     namespace = "io.reascale.app"
@@ -15,12 +27,13 @@ android {
     ndkVersion = "27.0.12077973"
 
     // [FIX 2026-08-26] 发布签名：密钥库在仓库根 keystore/ 目录（已 gitignore，不入库）
+    // [P0-FIX 2026-12-05] 口令改从环境变量 / local.properties 读取，彻底移出仓库
     signingConfigs {
         create("release") {
             storeFile = file("../keystore/reascale-release.jks")
-            storePassword = "ReaScale2026!"
-            keyAlias = "reascale"
-            keyPassword = "ReaScale2026!"
+            storePassword = signingSecret("REASCALE_STORE_PASSWORD", "reascale.storePassword")
+            keyAlias = signingSecret("REASCALE_KEY_ALIAS", "reascale.keyAlias").ifEmpty { "reascale" }
+            keyPassword = signingSecret("REASCALE_KEY_PASSWORD", "reascale.keyPassword")
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -30,9 +43,12 @@ android {
     defaultConfig {
         applicationId = "io.reascale.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 62
-        versionName = "0.3.1-a75"
+        // [P0-FIX 2026-12-05] 35 → 36：Play 自 2026-08-31 起要求新应用/更新 target API 36，
+        // 35 会在 Play Console 上传阶段被直接拒收（扩展期已于 2026-11-01 结束）。
+        targetSdk = 36
+        versionCode = 63
+        // [P0-FIX 2026-12-05] 去掉 -a75 alpha 后缀：进生产轨道不能带 alpha 标记
+        versionName = "0.4.0"
         vectorDrawables { useSupportLibrary = true }
         // [FIX 2026-08-18] 仪器测试需要显式 runner（androidTest 用）
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -50,11 +50,26 @@ class ImageProcessor(
 ) {
     // [FIX 2026-08-11] 引擎缓存：复用 NcnnEngine 实例避免反复加载模型
     // 同时防止多个引擎实例并发推理导致 ncnn 内部死锁
-    private val engineCache = mutableMapOf<String, UpscaleEngine>()
+    // [P0-FIX 2026-12-05] mutableMapOf → ConcurrentHashMap：最多 4 个 worker 并发
+    // getOrPut/remove 时普通 HashMap 会结构损坏，还可能重复创建 ~50MB 的 native 引擎。
+    private val engineCache = java.util.concurrent.ConcurrentHashMap<String, UpscaleEngine>()
 
-    // [FIX 2026-08-18] 流式 JXL 路径已直接写盘完成，此字段携带最终 Uri（单任务实例）
-    @Volatile
-    private var streamingDoneUri: Uri? = null
+    /**
+     * 分块处理结果。
+     *
+     * [P0-FIX 2026-12-05] 原实现用单例字段 `streamingDoneUri` 传递流式输出 Uri：
+     * 该字段写入后**永不置空**，而 process() 又无条件早返回。后果是一旦队列里有任意
+     * 一张大图走了流式路径，后续每一张图都会直接返回上一张的输出 Uri 并被标记
+     * COMPLETED —— 批量处理静默产出错误文件（比崩溃更隐蔽）。
+     * 现改为显式返回值：天然按调用隔离，并发下也不会串扰。
+     */
+    private sealed interface TiledOutcome {
+        /** 常规路径：返回待编码的位图 */
+        data class Raster(val bitmap: Bitmap) : TiledOutcome
+
+        /** 流式路径：已直接写盘完成，返回最终 Uri */
+        data class Streamed(val uri: Uri) : TiledOutcome
+    }
 
     /**
      * 处理单个 Job，更新进度 + 最终状态
@@ -121,7 +136,7 @@ class ImageProcessor(
         // 这样 OnnxEngine 的并行 tile 能力在中等大图上能充分发挥
         val baseNameEarly = try { job.sourceDisplayName.substringBeforeLast('.') }
             catch (t: Throwable) { "image" }
-        var finalBitmap: Bitmap = try {
+        val tiledOutcome: TiledOutcome = try {
             // [THRESHOLD-FIX 2026-08-29] 整图路径内存阈值（搜证后重设）：
             // - WebP(libwebp) 最大 16383px 边；HEVC 硬件编码器 8K 级（8192 边）；
             //   AV1/libaom 实用上限 8192 边；JPEG/PNG 无实用上限（流式兜底）
@@ -144,7 +159,7 @@ class ImageProcessor(
                 // 普通图/大图：整图解码 → OnnxEngine 内部并行 tile
                 val src = safeDecodeBitmap(context, srcUri, meta.width, meta.height)
                     ?: throw IllegalStateException("解码失败")
-                try {
+                val bmp = try {
                     // [FIX 2026-08-17] 引擎 tile 级进度 → 平滑映射 0.10..0.90
                     engine.upscale(src, job.upscalePlan) { p ->
                         progress(0.10f + p * 0.80f)
@@ -152,14 +167,19 @@ class ImageProcessor(
                 } finally {
                     if (!src.isRecycled) src.recycle()
                 }
+                TiledOutcome.Raster(bmp)
             }
         } catch (oom: OutOfMemoryError) {
             throw IllegalStateException("内存不足（OOM），请缩小图片或降低并发数", oom)
         }
-        // [FIX 2026-08-18] 流式 JXL：超大输出已直接写盘，跳过后续 bitmap 编码路径
-        streamingDoneUri?.let {
-            progress(1.0f)
-            return@runCatching it
+        // [P0-FIX 2026-12-05] 流式路径已直接写盘：返回**本次调用**自己的 Uri，
+        // 不再依赖共享字段（原实现会把上一张图的输出 Uri 串给当前任务）。
+        var finalBitmap: Bitmap = when (tiledOutcome) {
+            is TiledOutcome.Streamed -> {
+                progress(1.0f)
+                return@runCatching tiledOutcome.uri
+            }
+            is TiledOutcome.Raster -> tiledOutcome.bitmap
         }
         // [FIX 2026-08-16] 确保实际输出尺寸 = 目标放大倍数 × 原图
         // 引擎可能因 CHAIN 非整除（如 3x 模型 target=4）只输出了 baseScale 次方倍，
@@ -230,7 +250,7 @@ class ImageProcessor(
         baseName: String,  // 2026-08-08 v8.1: 大图 multi-PNG 需此参数
         job: ImageJob,
         progress: (Float) -> Unit
-    ): Bitmap {
+    ): TiledOutcome {
         val outW = srcW * factor
         val outH = srcH * factor
         val outPx = outW.toLong() * outH.toLong()
@@ -250,25 +270,21 @@ class ImageProcessor(
         // 其他格式暂不支持流式，明确报错并给出建议。
         if (!canFitSingleBitmap) {
             when (job.encodeOptions.format) {
-                OutputFormat.JXL -> {
+                OutputFormat.JXL -> return TiledOutcome.Streamed(
                     processTiledStreamingJxl(
                         engine, srcUri, srcW, srcH, factor, baseName, job, progress
                     )
-                    // 占位：process() 检测 streamingDoneUri 后直接返回，不走到尺寸校正
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-                }
-                OutputFormat.PNG -> {
+                )
+                OutputFormat.PNG -> return TiledOutcome.Streamed(
                     processTiledStreamingPng(
                         engine, srcUri, srcW, srcH, factor, baseName, job, progress
                     )
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-                }
-                OutputFormat.JPEG -> {
+                )
+                OutputFormat.JPEG -> return TiledOutcome.Streamed(
                     processTiledStreamingJpeg(
                         engine, srcUri, srcW, srcH, factor, baseName, job, progress
                     )
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-                }
+                )
                 // [FIX 2026-08-25] WebP/HEIC/HEIF/AVIF 均依赖整图编码器（HeifWriter
                 //   INPUT_MODE_BITMAP / libaom），无流式入口；且硬件 HEVC 编码器普遍有
                 //   分辨率上限（4K-8K），超大图必然失败 → 统一自动降级 JPEG，不再抛错
@@ -281,10 +297,11 @@ class ImageProcessor(
                         "⚠️ ${job.encodeOptions.format} 不支持超大图流式输出，已自动改用 JPEG"
                     )
                     val jpegJob = job.copy(encodeOptions = job.encodeOptions.copy(format = OutputFormat.JPEG))
-                    processTiledStreamingJpeg(
-                        engine, srcUri, srcW, srcH, factor, baseName, jpegJob, progress
+                    return TiledOutcome.Streamed(
+                        processTiledStreamingJpeg(
+                            engine, srcUri, srcW, srcH, factor, baseName, jpegJob, progress
+                        )
                     )
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
                 }
             }
         }
@@ -297,8 +314,10 @@ class ImageProcessor(
                 "超过单 canvas 上限 200MB。请缩小图片或降低放大倍数"
             )
         }
-        return processTiledSingleCanvas(
-            engine, srcUri, srcW, srcH, plan, factor, outW, outH, progress
+        return TiledOutcome.Raster(
+            processTiledSingleCanvas(
+                engine, srcUri, srcW, srcH, plan, factor, outW, outH, progress
+            )
         )
     }
 
@@ -315,7 +334,7 @@ class ImageProcessor(
         baseName: String,
         job: ImageJob,
         progress: (Float) -> Unit
-    ): Bitmap {
+    ): Uri {
         val outW = srcW * factor
         val outH = srcH * factor
         LogBus.i("ImageProcessor", "🟩 streaming-JPEG: src=${srcW}x${srcH} → out=${outW}x${outH} (${outW.toLong() * outH}px)")
@@ -373,9 +392,8 @@ class ImageProcessor(
             progress = progress
         )
         if (uri == null) throw IllegalStateException("流式 JPEG 输出失败")
-        streamingDoneUri = uri
         LogBus.i("ImageProcessor", "✅ streaming-JPEG done: $uri")
-        return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        return uri
     }
 
     /** 行带 tile 数据 */
@@ -446,7 +464,7 @@ class ImageProcessor(
         baseName: String,
         job: ImageJob,
         progress: (Float) -> Unit
-    ): Bitmap {
+    ): Uri {
         val outW = srcW * factor
         val outH = srcH * factor
         LogBus.i("ImageProcessor", "🟩 streaming-PNG: src=${srcW}x${srcH} → out=${outW}x${outH} (${outW.toLong() * outH}px)")
@@ -507,9 +525,8 @@ class ImageProcessor(
             progress = progress
         )
         if (uri == null) throw IllegalStateException("流式 PNG 输出失败")
-        streamingDoneUri = uri
         LogBus.i("ImageProcessor", "✅ streaming-PNG done: $uri")
-        return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        return uri
     }
 
     /**
@@ -517,8 +534,8 @@ class ImageProcessor(
      * 外部按无重叠 tile 网格逐个解码→推理，输出行直接流式
      * 喂入 libjxl（jxl_stream_writer JNI），完成后写 MediaStore/SAF。
      *
-     * 完成后设置 [streamingDoneUri]，process() 直接返回该 Uri。
-     * 返回 1x1 占位 Bitmap（process() 不会走到尺寸校正分支）。
+     * 完成后直接返回输出 Uri（[P0-FIX 2026-12-05] 已改为显式返回值，
+     * 不再经共享字段传递，避免跨任务串扰）。
      */
     private suspend fun processTiledStreamingJxl(
         engine: UpscaleEngine,
@@ -529,7 +546,7 @@ class ImageProcessor(
         baseName: String,
         job: ImageJob,
         progress: (Float) -> Unit
-    ): Bitmap {
+    ): Uri {
         val outW = srcW * factor
         val outH = srcH * factor
         LogBus.i("ImageProcessor", "🟩 streaming-JXL: src=${srcW}x${srcH} → out=${outW}x${outH} (${outW.toLong() * outH}px)")
@@ -593,9 +610,8 @@ class ImageProcessor(
         if (uri == null) {
             throw IllegalStateException("流式 JXL 输出失败")
         }
-        streamingDoneUri = uri
         LogBus.i("ImageProcessor", "✅ streaming-JXL done: $uri")
-        return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        return uri
     }
 
     /**

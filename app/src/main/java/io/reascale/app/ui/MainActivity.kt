@@ -52,21 +52,25 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
 
-    // [CRASH-FIX 2026-08-29] 选图保活：点选图前启动前台服务（前台时刻合法），返回后停止。
-    // 防止数千张选图期间进程退后台被系统 SIGKILL。
-    fun startKeepAlive() {
-        runCatching {
-            startForegroundService(
-                android.content.Intent(this, io.reascale.app.service.KeepAliveService::class.java)
-            )
-        }.onFailure { Log.e("MainActivity", "keepalive start failed", it) }
-    }
-
-    fun stopKeepAlive() {
-        runCatching {
-            stopService(
-                android.content.Intent(this, io.reascale.app.service.KeepAliveService::class.java)
-            )
+    /**
+     * [P0-B 2026-12-05] 主 CTA 直连系统相册选择器。
+     *
+     * 原实现：点主按钮 → AlertDialog「选择图片来源」三选一（扫描文件夹 / 文件管理器 / 相册），
+     * 最常用的"相册"被塞进 confirmButton 槽位，普通用户看不懂 → 主漏斗断裂。
+     * 现在主 CTA 一步直达 PhotoPicker（系统相册选择器）。
+     *
+     * [P0-B 2026-12-05] 同时移除 KeepAliveService（保活型前台服务，Play 政策不允许）：
+     * 选图前不再启动前台服务，所有 startKeepAlive/stopKeepAlive 调用点已删除。
+     */
+    private fun startPickFromGallery() {
+        try {
+            pickImagesLauncher?.launch(
+                androidx.activity.result.PickVisualMediaRequest(
+                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                )
+            ) ?: Log.e("MainActivity", "launcher null!")
+        } catch (t: Throwable) {
+            Log.e("MainActivity", "picker launch failed", t)
         }
     }
 
@@ -139,7 +143,6 @@ class MainActivity : ComponentActivity() {
                 )
             ) { uris ->
                 Log.i("MainActivity", "picker result: ${uris.size} uris")
-                stopKeepAlive()
                 if (uris.isEmpty()) return@registerForActivityResult
                 try {
                     val app = ReaScaleApp.get()
@@ -178,7 +181,6 @@ class MainActivity : ComponentActivity() {
             treePickerLauncher = registerForActivityResult(
                 androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
             ) { treeUri ->
-                stopKeepAlive()
                 if (treeUri == null) return@registerForActivityResult
                 try {
                     contentResolver.takePersistableUriPermission(
@@ -220,7 +222,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (uris.isEmpty()) return@registerForActivityResult
-                stopKeepAlive()
                 // 第三方管理器返回的 URI 是临时读权限：复制到内部缓存防丢失
                 lifecycleScope.launch(Dispatchers.IO) {
                     val fileUris = uris.mapIndexedNotNull { i, uri ->
@@ -269,6 +270,28 @@ class MainActivity : ComponentActivity() {
             Log.e("MainActivity", "register file picker failed", t)
         }
 
+        // [P0-A 2026-12-05] 冷启动续跑：进程被杀/重启后，若上次处于"处理中"状态
+        // (processingEnabled == true) 且队列仍有未完成任务，自动恢复调度，
+        // 不必等用户切到"队列"页手点"全部开始"。
+        // （另有 QueueResumeWorker 每 15min 的系统级兜底，二者同源同语义）
+        lifecycleScope.launch {
+            try {
+                val app = ReaScaleApp.get()
+                // 等 Application 异步初始化（引擎档案）就绪，最多 8s；QueueRunner 内部也会等，这里避免空转
+                var waited = 0
+                while (!app.isReady && waited < 8_000) {
+                    kotlinx.coroutines.delay(100)
+                    waited += 100
+                }
+                if (app.isReady && app.processingEnabled && app.queueManager.hasOutstanding()) {
+                    app.queueRunner.start()
+                    Log.i("MainActivity", "cold-start resume: 队列仍有未完成任务，已恢复处理")
+                }
+            } catch (t: Throwable) {
+                Log.w("MainActivity", "cold-start resume failed", t)
+            }
+        }
+
         setContent {
             // ⚠️ 注意：ReaScaleApp.get() 不在这里直接调，挪到 lambda 里 + try-catch
             // 防止极小概率 instance 未初始化时闪退
@@ -304,7 +327,7 @@ class MainActivity : ComponentActivity() {
                 }.distinctBy { it.activityInfo.packageName }
             }
 
-            // [CRASH-FIX 2026-08-29] 选图前启动保活前台服务（成员方法 startKeepAlive/stopKeepAlive）
+            // [P0-B 2026-12-05] 调起第三方文件管理器（选图前不再启动保活前台服务）
             fun launchFileManager(ri: android.content.pm.ResolveInfo) {
                 val intent = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
                     type = "image/*"
@@ -313,7 +336,6 @@ class MainActivity : ComponentActivity() {
                     setClassName(ri.activityInfo.packageName, ri.activityInfo.name)
                 }
                 try {
-                    startKeepAlive()
                     filePickerLauncher?.launch(intent)
                 } catch (t: Throwable) {
                     Log.e("MainActivity", "launch fm failed: ${ri.activityInfo.packageName}", t)
@@ -326,7 +348,11 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     ReaScaleApp(
-                        pickImages = { showSourceDialog = true }
+                        // [P0-B 2026-12-05] 主 CTA 直连系统相册：不再弹「选择图片来源」三选一
+                        pickImages = { startPickFromGallery() },
+                        // [P0-B-fix 2026-12-05] 队列页「+ 新建批处理」= 批量导入入口
+                        // （扫描文件夹 / 第三方文件管理器），保住批量能力不被删成死代码
+                        pickMore = { showSourceDialog = true }
                     )
 
                     // 来源选择对话框
@@ -356,7 +382,6 @@ class MainActivity : ComponentActivity() {
                                         if (fms.isEmpty()) {
                                             // 无第三方文件管理器：回退 SAF
                                             try {
-                                                startKeepAlive()
                                                 filePickerLauncher?.launch(
                                                     android.content.Intent(
                                                         android.content.Intent.ACTION_OPEN_DOCUMENT
@@ -380,16 +405,7 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(onClick = {
                                     showSourceDialog = false
-                                    try {
-                                        startKeepAlive()
-                                        pickImagesLauncher?.launch(
-                                            androidx.activity.result.PickVisualMediaRequest(
-                                                androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
-                                            )
-                                        ) ?: Log.e("MainActivity", "launcher null!")
-                                    } catch (t: Throwable) {
-                                        Log.e("MainActivity", "picker launch failed", t)
-                                    }
+                                    startPickFromGallery()
                                 }) {
                                     Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.size(4.dp))
@@ -420,7 +436,6 @@ class MainActivity : ComponentActivity() {
                                         onClick = {
                                             if (folderScanBusy) return@TextButton
                                             showFolderInputDialog = false
-                                            startKeepAlive()
                                             treePickerLauncher?.launch(null)
                                         },
                                         enabled = !folderScanBusy

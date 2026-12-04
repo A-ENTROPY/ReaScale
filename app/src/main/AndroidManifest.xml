@@ -51,20 +51,20 @@
         </activity>
 
         <!-- [FIX 2026-08-17] 队列处理前台服务（"锁屏也跑"设置项） -->
+        <!-- [P0-C 2026-12-05] PROPERTY_SPECIAL_USE_FGS_SUBTYPE 必须写在对应 <service> 标签**内部**
+             （Play 上架要求：property 绑定的就是所在 service；放在 <application> 下会被判为无效声明）。
+             同时删掉同名 property 重复声明（原先两条同名 property 互相覆盖）。 -->
         <service
             android:name=".service.ProcessingForegroundService"
             android:exported="false"
-            android:foregroundServiceType="specialUse" />
-        <property
-            android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-            android:value="image_upscaling_batch" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Batch AI image upscaling runs in the background and shows progress while the user-selected queue is processed" />
+        </service>
 
-        <service
-        android:name=".service.KeepAliveService"
-        android:foregroundServiceType="specialUse" />
-        <property
-            android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-            android:value="image_upscaling_batch" />
+        <!-- [P0-B 2026-12-05] 已移除 .service.KeepAliveService（选图保活前台服务）：
+             Play 政策不允许纯粹的"保活"型前台服务，且选图流程已不需要它。 -->
     </application>
 
 </manifest>

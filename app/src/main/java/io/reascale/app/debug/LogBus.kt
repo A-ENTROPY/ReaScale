@@ -12,6 +12,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -25,6 +29,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 不依赖 Context，应用启动即可用（ReaScaleApp.onCreate 第一行就 init）。
  * 容量上限：MAX_ENTRIES 条，超过自动丢弃最老的（FIFO）
+ *
+ * [P1-FIX 2026-12-05] 落盘（sink）改为异步单线程 + 批量写：
+ * 旧实现每条日志都在 synchronized 里做列表复制 + 新建 SimpleDateFormat + open/append/close
+ * 一次文件，等于主线程同步 IO（处理大图时 tile 进度日志频繁 → 掉帧/卡顿），且文件无上限无轮转。
+ * 现在：log() 锁内只做内存入队；后台 LogBus-Sink 线程按 300ms 窗口合并写入，文件超过 8MB 轮转。
+ * 公开方法签名与调用方行为（entries / d / i / w / e / clear / snapshotText / sinkFilePath）不变。
  */
 object LogBus {
 
@@ -44,6 +54,16 @@ object LogBus {
 
     private const val MAX_ENTRIES = 2000
 
+    // ── [P1-FIX 2026-12-05] 落盘（异步批量）参数 ──
+    /** 单文件大小上限：超过则轮转成 reascale_log.txt.1（只保留一份历史，避免撑爆存储） */
+    private const val MAX_SINK_BYTES = 8L * 1024 * 1024
+    /** 批量写盘窗口：首次入队后延迟这么久再写，窗口内的多条日志合并成一次 append */
+    private const val FLUSH_DELAY_MS = 300L
+    /** 待写盘队列上限（条）：满了丢最旧的（与内存 FIFO 语义一致，绝不阻塞调用线程） */
+    private const val MAX_PENDING = 4096
+    /** 单次批量最多写多少行（极端积压时避免一次拼出巨大字符串） */
+    private const val MAX_BATCH = 512
+
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
     val entries: StateFlow<List<Entry>> = _entries.asStateFlow()
 
@@ -52,6 +72,26 @@ object LogBus {
     @Volatile private var sinkFile: File? = null
 
     private val lock = Any()
+
+    /** [P1-FIX] 待落盘条目（有界）：log() 只入队，真正的文件 IO 全部在 LogBus-Sink 线程 */
+    private val pendingSink = LinkedBlockingQueue<Entry>(MAX_PENDING)
+
+    /** [P1-FIX] 唯一的后台写盘线程（daemon，不阻止进程退出；顺序由单线程保证） */
+    private val sinkWorker: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "LogBus-Sink").apply { isDaemon = true }
+        }
+
+    /** [P1-FIX] 是否已排了一个 flush 任务（合并窗口内的多条日志，避免每条都排期） */
+    private val flushScheduled = AtomicBoolean(false)
+
+    /** [P1-FIX] clear() 请求：下一次落盘先截断文件（截断本身也是 IO，放后台做） */
+    private val sinkTruncatePending = AtomicBoolean(false)
+
+    /** [P1-FIX] SimpleDateFormat 非线程安全 → 每个线程各一份（主线程不再格式化时间） */
+    private val tsFormat = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
+
+    private val shutdownHookInstalled = AtomicBoolean(false)
 
     private val logcatMirrorStarted = AtomicBoolean(false)
     private val crashHandlerInstalled = AtomicBoolean(false)
@@ -151,31 +191,42 @@ object LogBus {
         }
     }
 
-    /** 强制把内存日志落盘（崩溃前调用，防止丢失） */
+    /**
+     * 强制把内存日志落盘（崩溃前调用，防止丢失）。
+     *
+     * [P1-FIX 2026-12-05] 后台线程可能有积压没写完 → 这里同步写掉（只在崩溃/显式 flush 时发生，
+     * 不在主线程常规路径上）。旧实现把内存里的全部条目再 append 一遍，会写出重复行；
+     * 现在只写"还没落盘"的 pendingSink。
+     */
     fun flushSink() {
-        synchronized(lock) {
-            val f = sinkFile ?: return
-            runCatching {
-                val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-                _entries.value.forEach { e ->
-                    f.appendText("${sdf.format(Date(e.ts))} ${e.level.tag}/${e.tag}: ${e.message}\n")
-                }
-            }
+        val batch = ArrayList<Entry>()
+        val needTruncate = synchronized(lock) {
+            pendingSink.drainTo(batch)
+            sinkTruncatePending.getAndSet(false)
         }
+        val f = sinkFile ?: return
+        if (needTruncate) runCatching { f.writeText("") }
+        if (batch.isEmpty()) return
+        appendLines(f, batch.map { formatEntry(it) })
     }
 
     /** 设置落盘目录（ReaScaleApp.onCreate 里调一次） */
     fun setSinkDir(dir: File) {
+        // [P1-FIX 2026-12-05] mkdirs 是 IO → 不放在锁里（旧实现在 synchronized 内 mkdirs）
+        runCatching { dir.mkdirs() }
         synchronized(lock) {
-            sinkDir = dir.apply { mkdirs() }
+            sinkDir = dir
             sinkFile = File(dir, "reascale_log.txt")
         }
+        installShutdownHook()
+        // 让后台线程立刻建立/校验文件（此前 sinkFile 为 null，log() 不会入队）
+        scheduleFlush(0L)
     }
 
     /** 主入口 */
     fun log(level: Level, tag: String, message: String) {
         val entry = Entry(System.currentTimeMillis(), level, tag, message)
-        synchronized(lock) {
+        val hasSink = synchronized(lock) {
             val list = _entries.value
             val newList = if (list.size >= MAX_ENTRIES) {
                 list.drop(list.size - MAX_ENTRIES + 1) + entry
@@ -183,14 +234,13 @@ object LogBus {
                 list + entry
             }
             _entries.value = newList
-            // 落盘（可选）
-            sinkFile?.let { f ->
-                runCatching {
-                    val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.ts))
-                    f.appendText("$ts ${entry.level.tag}/${entry.tag}: ${entry.message}\n")
-                }
-            }
+            // [P1-FIX 2026-12-05] 锁内只做内存操作：不做文件 IO、不新建 SimpleDateFormat。
+            // 旧实现在这里 open/append/close 一次文件（每条日志一次主线程同步 IO）。
+            val sink = sinkFile
+            if (sink != null) enqueueSinkLocked(entry)
+            sink != null
         }
+        if (hasSink) scheduleFlush(FLUSH_DELAY_MS)
         // 镜像线程的日志不再输出到 logcat（防递归死循环）
         if (mirroring.get() == true) return
         // 同时输出到 logcat 方便 adb 抓
@@ -213,8 +263,11 @@ object LogBus {
     fun clear() {
         synchronized(lock) {
             _entries.value = emptyList()
-            sinkFile?.writeText("")
+            // [P1-FIX 2026-12-05] 只清内存 + 标记截断；文件截断由后台线程做（锁内不做 IO）
+            pendingSink.clear()
+            sinkTruncatePending.set(true)
         }
+        scheduleFlush(0L)
     }
 
     /** 拼成可复制文本 */
@@ -235,4 +288,101 @@ object LogBus {
 
     /** 落盘文件路径（用于分享/导出） */
     fun sinkFilePath(): String? = sinkFile?.absolutePath
+
+    // ────────────────────────────────────────────────────────────────────────
+    // [P1-FIX 2026-12-05] 以下为异步落盘内部实现（不属于公开 API）
+    // ────────────────────────────────────────────────────────────────────────
+
+    /** 入队待写盘（调用方已持有 lock；队列满则丢最旧，保留最新，绝不阻塞） */
+    private fun enqueueSinkLocked(entry: Entry) {
+        if (!pendingSink.offer(entry)) {
+            pendingSink.poll()
+            pendingSink.offer(entry)
+        }
+    }
+
+    /** Entry → 一行落盘文本（只在后台/崩溃线程调用，时间格式化用 ThreadLocal） */
+    private fun formatEntry(e: Entry): String =
+        "${tsFormat.get()!!.format(Date(e.ts))} ${e.level.tag}/${e.tag}: ${e.message}"
+
+    /**
+     * 安排一次批量落盘（合并窗口）。
+     * 只保留一个在途任务：窗口内的后续日志不再重复排期，由同一次 drain 一并写掉。
+     */
+    private fun scheduleFlush(delayMs: Long) {
+        if (!flushScheduled.compareAndSet(false, true)) return
+        try {
+            sinkWorker.schedule(Runnable {
+                flushScheduled.set(false)
+                try {
+                    drainSink()
+                } catch (t: Throwable) {
+                    // 落盘失败不影响业务；下一条日志会重新排期
+                    Log.w("LogBus", "落盘失败: ${t.message}")
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            // 线程池已关闭等极端情况：放弃这次排期（下一条日志会重试）
+            flushScheduled.set(false)
+        }
+    }
+
+    /** 后台线程：批量取出待写条目 → 截断/轮转检查 → 一次 append */
+    private fun drainSink() {
+        val f = sinkFile
+        val needTruncate = sinkTruncatePending.getAndSet(false)
+        if (f == null) {
+            pendingSink.clear()
+            return
+        }
+        val lines = ArrayList<String>(64)
+        var n = 0
+        while (n < MAX_BATCH) {
+            val e = pendingSink.poll() ?: break
+            lines.add(formatEntry(e))
+            n++
+        }
+        if (needTruncate) runCatching { f.writeText("") }
+        if (lines.isNotEmpty()) appendLines(f, lines)
+        // 还有积压 → 立刻排下一批（不占主线程）
+        if (pendingSink.isNotEmpty()) scheduleFlush(0L)
+    }
+
+    /**
+     * 一次 append 写入一批行；文件超过 MAX_SINK_BYTES 先轮转成 `reascale_log.txt.1`。
+     * 只在后台线程 / 崩溃 flush 线程调用。
+     */
+    private fun appendLines(f: File, lines: List<String>) {
+        runCatching {
+            if (f.length() >= MAX_SINK_BYTES) {
+                val backup = File(f.absolutePath + ".1")
+                runCatching { if (backup.exists()) backup.delete() }
+                runCatching { f.renameTo(backup) }
+                // rename 失败（跨分区/被占用）→ 直接重建新文件
+                if (f.exists()) runCatching { f.delete() }
+            }
+            val sb = StringBuilder(64 * lines.size)
+            lines.forEach { sb.append(it).append('\n') }
+            f.appendText(sb.toString())
+        }.onFailure {
+            Log.w("LogBus", "写日志文件失败: ${f.absolutePath}: ${it.message}")
+        }
+    }
+
+    /**
+     * [P1-FIX 2026-12-05] 进程正常退出时 flush 积压日志
+     * （SIGKILL/abort 不会触发 hook，那类情况由 installCrashCapture 的 flushSink 兜底）
+     */
+    private fun installShutdownHook() {
+        if (!shutdownHookInstalled.compareAndSet(false, true)) return
+        runCatching {
+            Runtime.getRuntime().addShutdownHook(Thread({
+                try {
+                    flushSink()
+                } catch (_: Throwable) {
+                    // 退出路径不能再抛
+                }
+            }, "LogBus-FlushOnExit"))
+        }
+    }
 }

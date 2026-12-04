@@ -24,6 +24,8 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <exception>
+#include <new>
 
 #include "ncnn/net.h"
 #include "ncnn/gpu.h"
@@ -68,36 +70,101 @@ static std::string jstring2str(JNIEnv* env, jstring jstr) {
     return s;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// [P0-FIX 2026-12-05] JNI 边界异常防护
+//
+// 背景：ncnn / Vulkan 驱动内部会抛 std::bad_alloc（大图 / 显存不足），或驱动缺陷
+// 触发其它 C++ 异常。旧代码全文件 0 处 try/catch → 异常一旦越过 JNI 边界即 UB，
+// 实际表现为 std::terminate → SIGABRT：Java 侧 catch(Throwable) 抓不到、无 Java 栈，
+// 线上直接闪退（Play vitals 崩溃率主因）。
+//
+// 规则（本文件所有 JNI 函数统一遵守）：
+//   1) 函数体最外层 try { ... } catch (...) { ... }，catch 内只记录日志 + 返回安全默认值；
+//   2) catch (const std::bad_alloc&)       → 内存/显存不足
+//      catch (const std::exception& e)     → 记录 e.what()
+//      catch (...)                         → "unknown C++ exception"
+//   3) 绝不允许异常越过 JNI 边界。
+// ═══════════════════════════════════════════════════════════════════════════
+static void log_bad_alloc(const char* fn) {
+    __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+        "[P0-FIX] %s: std::bad_alloc（内存/显存不足），已捕获并降级返回", fn);
+}
+static void log_std_exception(const char* fn, const std::exception& e) {
+    __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+        "[P0-FIX] %s: C++ 异常: %s，已捕获并降级返回", fn, e.what());
+}
+static void log_unknown_exception(const char* fn) {
+    __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+        "[P0-FIX] %s: unknown C++ exception，已捕获并降级返回", fn);
+}
+
+// [P0-FIX 2026-12-05] 安全释放会话：net.clear()（Vulkan 设备销毁阶段可能抛异常）失败
+// 也必须继续 delete，且清理路径绝不向上抛（析构中抛异常 → std::terminate）
+static void destroy_session(Session* s) {
+    if (!s) return;
+    try { s->net.clear(); } catch (...) { log_unknown_exception("Session::net.clear"); }
+    try { delete s; } catch (...) { log_unknown_exception("delete Session"); }
+}
+
 static jlong session_new(JNIEnv* env, jobject thiz, jint gpuid, jint threads, jboolean tta) {
     (void)env; (void)thiz; (void)tta;
-    // [PERF 2026-08-29] Vulkan：gpuid>=0 且 GPU 可用才启用（create_gpu_instance 在
-    // 首次调用时加载 Vulkan 驱动，失败则 get_gpu_count()==0 → 自动回退 CPU）
-    if (gpuid >= 0 && !g_gpu_inited) {
-        ncnn::create_gpu_instance();
-        g_gpu_inited = true;
+    // [P0-FIX 2026-12-05] 最外层异常防护：创建失败返回 0（Kotlin 侧见到 0 立刻抛清晰异常，
+    // 不再把空句柄拿去继续调用）
+    Session* s = nullptr;
+    try {
+        // [PERF 2026-08-29] Vulkan：gpuid>=0 且 GPU 可用才启用（create_gpu_instance 在
+        // 首次调用时加载 Vulkan 驱动，失败则 get_gpu_count()==0 → 自动回退 CPU）
+        if (gpuid >= 0 && !g_gpu_inited) {
+            ncnn::create_gpu_instance();
+            g_gpu_inited = true;
+        }
+        s = new Session();
+        // [FIX 2026-08-16] 线程数可调，限制 1-4（OpenMP 多线程在部分设备可能死锁）
+        s->num_threads = threads > 0 ? (threads < 5 ? threads : 4) : 1;
+        if (gpuid >= 0 && g_gpu_inited && ncnn::get_gpu_count() > 0) {
+            s->use_vulkan = true;
+            __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "session_new gpuid=%d GPU 可用 → Vulkan 启用", gpuid);
+        } else {
+            __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "session_new gpuid=%d GPU 不可用 → CPU 回退", gpuid);
+        }
+        return reinterpret_cast<jlong>(s);
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_new");
+        destroy_session(s);
+        return 0;
+    } catch (const std::exception& e) {
+        log_std_exception("session_new", e);
+        destroy_session(s);
+        return 0;
+    } catch (...) {
+        log_unknown_exception("session_new");
+        destroy_session(s);
+        return 0;
     }
-    Session* s = new Session();
-    // [FIX 2026-08-16] 线程数可调，限制 1-4（OpenMP 多线程在部分设备可能死锁）
-    s->num_threads = threads > 0 ? (threads < 5 ? threads : 4) : 1;
-    if (gpuid >= 0 && g_gpu_inited && ncnn::get_gpu_count() > 0) {
-        s->use_vulkan = true;
-        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "session_new gpuid=%d GPU 可用 → Vulkan 启用", gpuid);
-    } else {
-        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "session_new gpuid=%d GPU 不可用 → CPU 回退", gpuid);
-    }
-    return reinterpret_cast<jlong>(s);
 }
 
 /** [PERF 2026-08-29] 查询设备可用 GPU 数（Kotlin 决定是否请求 Vulkan 会话） */
 static jint ncnn_gpu_count(JNIEnv* env, jobject thiz) {
     (void)env; (void)thiz;
-    if (!g_gpu_inited) {
-        ncnn::create_gpu_instance();
-        g_gpu_inited = true;
+    // [P0-FIX 2026-12-05] 异常 → 返回 0（Kotlin 视为"无 Vulkan"回退 CPU，绝不崩溃）
+    try {
+        if (!g_gpu_inited) {
+            ncnn::create_gpu_instance();
+            g_gpu_inited = true;
+        }
+        int n = ncnn::get_gpu_count();
+        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "gpu_count=%d", n);
+        return n;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("ncnn_gpu_count");
+        return 0;
+    } catch (const std::exception& e) {
+        log_std_exception("ncnn_gpu_count", e);
+        return 0;
+    } catch (...) {
+        log_unknown_exception("ncnn_gpu_count");
+        return 0;
     }
-    int n = ncnn::get_gpu_count();
-    __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "gpu_count=%d", n);
-    return n;
 }
 
 // [FIX 2026-08-17 v2] 自动探测：输出尺寸公式 + 输入域对照实验
@@ -203,44 +270,56 @@ static jboolean session_load_assets(
     jobject asset_mgr, jstring param_path, jbyteArray bin_data
 ) {
     (void)bin_data;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (!s) return JNI_FALSE;
-    s->net.clear();
-    s->net.opt.num_threads = s->num_threads;
-    // [PERF 2026-08-29] Vulkan 启用（GPU 可用会话）：fp16 全开最大提速
-    s->net.opt.use_vulkan_compute = s->use_vulkan;
-    s->net.opt.use_fp16_packed = s->use_vulkan;
-    s->net.opt.use_fp16_storage = s->use_vulkan;
-    s->net.opt.use_fp16_arithmetic = s->use_vulkan;
-    s->net.opt.use_packing_layout = false;
-    s->net.opt.use_bf16_storage = false;
-    s->net.opt.use_int8_storage = false;
+    // [P0-FIX 2026-12-05] 最外层异常防护：加载失败只返回 JNI_FALSE，不让异常越过 JNI 边界
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (!s) return JNI_FALSE;
+        s->net.clear();
+        s->net.opt.num_threads = s->num_threads;
+        // [PERF 2026-08-29] Vulkan 启用（GPU 可用会话）：fp16 全开最大提速
+        s->net.opt.use_vulkan_compute = s->use_vulkan;
+        s->net.opt.use_fp16_packed = s->use_vulkan;
+        s->net.opt.use_fp16_storage = s->use_vulkan;
+        s->net.opt.use_fp16_arithmetic = s->use_vulkan;
+        s->net.opt.use_packing_layout = false;
+        s->net.opt.use_bf16_storage = false;
+        s->net.opt.use_int8_storage = false;
 
-    AAssetManager* mgr = AAssetManager_fromJava(env, asset_mgr);
-    if (!mgr) return JNI_FALSE;
-    std::string ppath = jstring2str(env, param_path);
-    if (ppath.empty()) return JNI_FALSE;
-    if (s->net.load_param(mgr, ppath.c_str()) != 0) { return JNI_FALSE; }
-    std::string bpath = ppath;
-    size_t dot = bpath.rfind(".param");
-    if (dot != std::string::npos) bpath.replace(dot, 6, ".bin");
-    else bpath += ".bin";
-    if (s->net.load_model(mgr, bpath.c_str()) != 0) { return JNI_FALSE; }
+        AAssetManager* mgr = AAssetManager_fromJava(env, asset_mgr);
+        if (!mgr) return JNI_FALSE;
+        std::string ppath = jstring2str(env, param_path);
+        if (ppath.empty()) return JNI_FALSE;
+        if (s->net.load_param(mgr, ppath.c_str()) != 0) { return JNI_FALSE; }
+        std::string bpath = ppath;
+        size_t dot = bpath.rfind(".param");
+        if (dot != std::string::npos) bpath.replace(dot, 6, ".bin");
+        else bpath += ".bin";
+        if (s->net.load_model(mgr, bpath.c_str()) != 0) { return JNI_FALSE; }
 
-    // [FIX 2026-08-16] 自动探测输入/输出 blob 名（兼容 waifu2x/Real-ESRGAN 等导入模型）
-    {
-        const std::vector<const char*>& in_names = s->net.input_names();
-        const std::vector<const char*>& out_names = s->net.output_names();
-        if (!in_names.empty()) s->in_blob = in_names[0];
-        else s->in_blob = "in0";  // 兜底
-        if (!out_names.empty()) s->out_blob = out_names[0];
-        else s->out_blob = "out0";
-        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
-            "模型加载成功: %s | in_blob=%s out_blob=%s",
-            ppath.c_str(), s->in_blob.c_str(), s->out_blob.c_str());
+        // [FIX 2026-08-16] 自动探测输入/输出 blob 名（兼容 waifu2x/Real-ESRGAN 等导入模型）
+        {
+            const std::vector<const char*>& in_names = s->net.input_names();
+            const std::vector<const char*>& out_names = s->net.output_names();
+            if (!in_names.empty()) s->in_blob = in_names[0];
+            else s->in_blob = "in0";  // 兜底
+            if (!out_names.empty()) s->out_blob = out_names[0];
+            else s->out_blob = "out0";
+            __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
+                "模型加载成功: %s | in_blob=%s out_blob=%s",
+                ppath.c_str(), s->in_blob.c_str(), s->out_blob.c_str());
+        }
+        session_probe_crop(s);
+        return JNI_TRUE;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_load_assets");
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        log_std_exception("session_load_assets", e);
+        return JNI_FALSE;
+    } catch (...) {
+        log_unknown_exception("session_load_assets");
+        return JNI_FALSE;
     }
-    session_probe_crop(s);
-    return JNI_TRUE;
 }
 
 // [FIX 2026-08-16] 自动探测模型有效裁剪（crop）与正确 prepadding
@@ -252,46 +331,58 @@ static jboolean session_load_from_file(
     JNIEnv* env, jobject thiz, jlong handle,
     jstring param_path, jstring bin_path
 ) {
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (!s) return JNI_FALSE;
-    s->net.clear();
-    s->net.opt.num_threads = s->num_threads;
-    // [PERF 2026-08-29] Vulkan 启用（GPU 可用会话）同样作用于文件加载路径
-    s->net.opt.use_vulkan_compute = s->use_vulkan;
-    s->net.opt.use_fp16_packed = s->use_vulkan;
-    s->net.opt.use_fp16_storage = s->use_vulkan;
-    s->net.opt.use_fp16_arithmetic = s->use_vulkan;
-    s->net.opt.use_packing_layout = false;
-    s->net.opt.use_bf16_storage = false;
-    s->net.opt.use_int8_storage = false;
+    // [P0-FIX 2026-12-05] 最外层异常防护：加载失败只返回 JNI_FALSE，不让异常越过 JNI 边界
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (!s) return JNI_FALSE;
+        s->net.clear();
+        s->net.opt.num_threads = s->num_threads;
+        // [PERF 2026-08-29] Vulkan 启用（GPU 可用会话）同样作用于文件加载路径
+        s->net.opt.use_vulkan_compute = s->use_vulkan;
+        s->net.opt.use_fp16_packed = s->use_vulkan;
+        s->net.opt.use_fp16_storage = s->use_vulkan;
+        s->net.opt.use_fp16_arithmetic = s->use_vulkan;
+        s->net.opt.use_packing_layout = false;
+        s->net.opt.use_bf16_storage = false;
+        s->net.opt.use_int8_storage = false;
 
-    std::string ppath = jstring2str(env, param_path);
-    std::string bpath = jstring2str(env, bin_path);
-    if (ppath.empty() || bpath.empty()) return JNI_FALSE;
+        std::string ppath = jstring2str(env, param_path);
+        std::string bpath = jstring2str(env, bin_path);
+        if (ppath.empty() || bpath.empty()) return JNI_FALSE;
 
-    if (s->net.load_param(ppath.c_str()) != 0) {
-        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn", "load_param(file:%s) failed", ppath.c_str());
+        if (s->net.load_param(ppath.c_str()) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn", "load_param(file:%s) failed", ppath.c_str());
+            return JNI_FALSE;
+        }
+        if (s->net.load_model(bpath.c_str()) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn", "load_model(file:%s) failed", bpath.c_str());
+            return JNI_FALSE;
+        }
+
+        // 自动探测 blob 名
+        {
+            const std::vector<const char*>& in_names = s->net.input_names();
+            const std::vector<const char*>& out_names = s->net.output_names();
+            if (!in_names.empty()) s->in_blob = in_names[0];
+            else s->in_blob = "in0";
+            if (!out_names.empty()) s->out_blob = out_names[0];
+            else s->out_blob = "out0";
+            __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
+                "文件模型加载成功: %s | in_blob=%s out_blob=%s",
+                ppath.c_str(), s->in_blob.c_str(), s->out_blob.c_str());
+        }
+        session_probe_crop(s);
+        return JNI_TRUE;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_load_from_file");
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        log_std_exception("session_load_from_file", e);
+        return JNI_FALSE;
+    } catch (...) {
+        log_unknown_exception("session_load_from_file");
         return JNI_FALSE;
     }
-    if (s->net.load_model(bpath.c_str()) != 0) {
-        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn", "load_model(file:%s) failed", bpath.c_str());
-        return JNI_FALSE;
-    }
-
-    // 自动探测 blob 名
-    {
-        const std::vector<const char*>& in_names = s->net.input_names();
-        const std::vector<const char*>& out_names = s->net.output_names();
-        if (!in_names.empty()) s->in_blob = in_names[0];
-        else s->in_blob = "in0";
-        if (!out_names.empty()) s->out_blob = out_names[0];
-        else s->out_blob = "out0";
-        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
-            "文件模型加载成功: %s | in_blob=%s out_blob=%s",
-            ppath.c_str(), s->in_blob.c_str(), s->out_blob.c_str());
-    }
-    session_probe_crop(s);
-    return JNI_TRUE;
 }
 
 // 推理单个 tile：从原图取扩边 ROI（真实重叠）→ 边界外才镜像 pad → 推理 → 写回
@@ -456,162 +547,270 @@ static jboolean session_process(
     jobject progress_listener
 ) {
     (void)noise;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (!s) return JNI_FALSE;
-    if (scale > 0) s->scale = scale;
-    if (tile_size >= 32) s->tile_size = tile_size;
-    // [FIX 2026-08-17 v2] prepadding 选择（写回统一取中间区域，见 process_tile）：
-    //   p = max(官方经验值, 探测值, Kotlin 传入值, 3)
-    // - 官方经验值：Real-CUGAN 2x=18/3x=14/4x=19（nihui realcugan-ncnn-vulkan）
-    // - 探测值：对导入模型推导（4W-12 类模型探测出 pad=1，被下限 3 与官方值抬升）
-    // - 下限 3：写回覆盖需要 p*scale ≥ K（K=12 → p≥3），且 pad 大只增加重叠不破坏正确性
-    {
-        int default_pad = (s->scale == 2) ? 18 : (s->scale == 3) ? 14 : (s->scale == 4) ? 19 : 18;
-        int p = default_pad;
-        if (s->probed_prepadding > 0) p = std::max(p, s->probed_prepadding);
-        if (prepadding > 0) p = std::max(p, prepadding);
-        p = std::max(p, 3);
-        s->prepadding = p;
-    }
-    const int sc = s->scale;
-    const int p = s->prepadding;
+    // [P0-FIX 2026-12-05] 最外层异常防护 + 像素锁状态跟踪：
+    //  1) 任何 C++ 异常（ncnn::Mat 分配失败 → bad_alloc、Vulkan/驱动异常）都在此收敛，
+    //     返回 JNI_FALSE（Kotlin 侧转 IllegalStateException → 任务标 FAILED），绝不越过 JNI 边界；
+    //  2) 异常路径必须 unlockPixels：否则 Bitmap 永久处于锁定态，后续复用/回收会失败。
+    bool in_locked = false;
+    bool out_locked = false;
+    auto unlock_all = [&]() {
+        if (in_locked) { AndroidBitmap_unlockPixels(env, input_bmp); in_locked = false; }
+        if (out_locked) { AndroidBitmap_unlockPixels(env, output_bmp); out_locked = false; }
+    };
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (!s) return JNI_FALSE;
+        if (scale > 0) s->scale = scale;
+        if (tile_size >= 32) s->tile_size = tile_size;
+        // [FIX 2026-08-17 v2] prepadding 选择（写回统一取中间区域，见 process_tile）：
+        //   p = max(官方经验值, 探测值, Kotlin 传入值, 3)
+        // - 官方经验值：Real-CUGAN 2x=18/3x=14/4x=19（nihui realcugan-ncnn-vulkan）
+        // - 探测值：对导入模型推导（4W-12 类模型探测出 pad=1，被下限 3 与官方值抬升）
+        // - 下限 3：写回覆盖需要 p*scale ≥ K（K=12 → p≥3），且 pad 大只增加重叠不破坏正确性
+        {
+            int default_pad = (s->scale == 2) ? 18 : (s->scale == 3) ? 14 : (s->scale == 4) ? 19 : 18;
+            int p = default_pad;
+            if (s->probed_prepadding > 0) p = std::max(p, s->probed_prepadding);
+            if (prepadding > 0) p = std::max(p, prepadding);
+            p = std::max(p, 3);
+            s->prepadding = p;
+        }
+        const int sc = s->scale;
+        const int p = s->prepadding;
 
-    AndroidBitmapInfo in_info, out_info;
-    if (AndroidBitmap_getInfo(env, input_bmp, &in_info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
-    if (AndroidBitmap_getInfo(env, output_bmp, &out_info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+        AndroidBitmapInfo in_info, out_info;
+        if (AndroidBitmap_getInfo(env, input_bmp, &in_info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+        if (AndroidBitmap_getInfo(env, output_bmp, &out_info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
 
-    const int w = in_info.width;
-    const int h = in_info.height;
-    const int in_stride = in_info.stride;
-    const int out_stride = out_info.stride;
+        const int w = in_info.width;
+        const int h = in_info.height;
+        const int in_stride = in_info.stride;
+        const int out_stride = out_info.stride;
 
-    // 输出 bitmap 尺寸必须 = w*sc x h*sc
-    if (out_info.width != w * sc || out_info.height != h * sc) {
-        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
-            "输出尺寸不匹配: 期望 %dx%d 实得 %dx%d", w * sc, h * sc, out_info.width, out_info.height);
-        return JNI_FALSE;
-    }
+        // 输出 bitmap 尺寸必须 = w*sc x h*sc
+        if (out_info.width != w * sc || out_info.height != h * sc) {
+            __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+                "输出尺寸不匹配: 期望 %dx%d 实得 %dx%d", w * sc, h * sc, out_info.width, out_info.height);
+            return JNI_FALSE;
+        }
 
-    void* in_pixels = nullptr;
-    void* out_pixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, input_bmp, &in_pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
-    if (AndroidBitmap_lockPixels(env, output_bmp, &out_pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        AndroidBitmap_unlockPixels(env, input_bmp);
-        return JNI_FALSE;
-    }
+        void* in_pixels = nullptr;
+        void* out_pixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, input_bmp, &in_pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+        in_locked = true;
+        if (AndroidBitmap_lockPixels(env, output_bmp, &out_pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
+            unlock_all();
+            return JNI_FALSE;
+        }
+        out_locked = true;
 
-    const int tile_nopad = s->tile_size;
-    const int xtiles = (w + tile_nopad - 1) / tile_nopad;
-    const int ytiles = (h + tile_nopad - 1) / tile_nopad;
+        const int tile_nopad = s->tile_size;
+        const int xtiles = (w + tile_nopad - 1) / tile_nopad;
+        const int ytiles = (h + tile_nopad - 1) / tile_nopad;
 
-    __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
-        "process: in=%dx%d scale=%d tile=%d pad=%d tiles=%dx%d residual=%d probed_crop=%d",
-        w, h, sc, tile_nopad, p, xtiles, ytiles, s->is_residual ? 1 : 0, s->probed_crop);
+        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn",
+            "process: in=%dx%d scale=%d tile=%d pad=%d tiles=%dx%d residual=%d probed_crop=%d",
+            w, h, sc, tile_nopad, p, xtiles, ytiles, s->is_residual ? 1 : 0, s->probed_crop);
 
-    // 进度回调（listener.onProgress(float)），每 tile 一次
-    jmethodID on_progress = nullptr;
-    jclass listener_cls = nullptr;
-    if (progress_listener != nullptr) {
-        listener_cls = env->GetObjectClass(progress_listener);
-        on_progress = env->GetMethodID(listener_cls, "onProgress", "(F)V");
-    }
-    const int total_tiles = xtiles * ytiles;
-    int done_tiles = 0;
+        // 进度回调（listener.onProgress(float)），每 tile 一次
+        jmethodID on_progress = nullptr;
+        jclass listener_cls = nullptr;
+        if (progress_listener != nullptr) {
+            listener_cls = env->GetObjectClass(progress_listener);
+            on_progress = env->GetMethodID(listener_cls, "onProgress", "(F)V");
+        }
+        const int total_tiles = xtiles * ytiles;
+        int done_tiles = 0;
 
-    // [PERF 2026-08-25] tile 行带并行：一行带内的 xtiles 用 std::thread 并行推理。
-    // - ncnn::Net 允许多个 Extractor 并发（官方 realesrgan/realcugan 用 OpenMP 并行 tile）
-    // - 每个 tile 独立读写输出位图的不同矩形 → 无数据竞争
-    // - 进度回调在行带结束的主线程统一调用（JNI env 非本线程安全使用）
-    // - [FIX 过订阅] par × opt.num_threads ≤ CPU 核数：par = min(N,4)，tile 内 = ceil(N/par)
-    //   （此前两者同为 N → 36+ 线程挤 8 核，sys 占比 138-444%）
-    const int hw = s->num_threads > 0 ? s->num_threads : 4;
-    const int par = std::min(hw, 4);
-    const int inner_threads = std::max(1, hw / par);
-    s->net.opt.num_threads = inner_threads;
-    __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "parallel: par=%d inner=%d", par, inner_threads);
-    std::atomic<int> done_atomic{0};
-    std::atomic<bool> failed_atomic{false};
+        // [PERF 2026-08-25] tile 行带并行：一行带内的 xtiles 用 std::thread 并行推理。
+        // - ncnn::Net 允许多个 Extractor 并发（官方 realesrgan/realcugan 用 OpenMP 并行 tile）
+        // - 每个 tile 独立读写输出位图的不同矩形 → 无数据竞争
+        // - 进度回调在行带结束的主线程统一调用（JNI env 非本线程安全使用）
+        // - [FIX 过订阅] par × opt.num_threads ≤ CPU 核数：par = min(N,4)，tile 内 = ceil(N/par)
+        //   （此前两者同为 N → 36+ 线程挤 8 核，sys 占比 138-444%）
+        const int hw = s->num_threads > 0 ? s->num_threads : 4;
+        const int par = std::min(hw, 4);
+        const int inner_threads = std::max(1, hw / par);
+        s->net.opt.num_threads = inner_threads;
+        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "parallel: par=%d inner=%d", par, inner_threads);
+        std::atomic<int> done_atomic{0};
+        std::atomic<bool> failed_atomic{false};
 
-    for (int yi = 0; yi < ytiles && !failed_atomic.load(); yi++) {
-        const int nthr = std::min(par, xtiles);
-        if (nthr <= 1) {
-            for (int xi = 0; xi < xtiles && !failed_atomic.load(); xi++) {
-                if (!process_tile(s, (const unsigned char*)in_pixels, w, h, in_stride,
-                        xi, yi, tile_nopad, (unsigned char*)out_pixels, out_stride)) {
-                    __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
-                        "tile(%d/%d,%d/%d) 失败", xi, xtiles, yi, ytiles);
-                    failed_atomic = true;
-                } else {
-                    done_atomic++;
-                }
-            }
-        } else {
-            std::vector<std::thread> workers;
-            for (int t = 0; t < nthr; t++) {
-                workers.emplace_back([&, t]() {
-                    for (int xi = t; xi < xtiles; xi += nthr) {
-                        if (failed_atomic.load()) return;
-                        if (!process_tile(s, (const unsigned char*)in_pixels, w, h, in_stride,
-                                xi, yi, tile_nopad, (unsigned char*)out_pixels, out_stride)) {
-                            __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
-                                "tile(%d/%d,%d/%d) 失败", xi, xtiles, yi, ytiles);
-                            failed_atomic = true;
-                            return;
-                        }
+        for (int yi = 0; yi < ytiles && !failed_atomic.load(); yi++) {
+            const int nthr = std::min(par, xtiles);
+            if (nthr <= 1) {
+                for (int xi = 0; xi < xtiles && !failed_atomic.load(); xi++) {
+                    if (!process_tile(s, (const unsigned char*)in_pixels, w, h, in_stride,
+                            xi, yi, tile_nopad, (unsigned char*)out_pixels, out_stride)) {
+                        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+                            "tile(%d/%d,%d/%d) 失败", xi, xtiles, yi, ytiles);
+                        failed_atomic = true;
+                    } else {
                         done_atomic++;
                     }
-                });
+                }
+            } else {
+                std::vector<std::thread> workers;
+                // [P0-FIX 2026-12-05] 线程创建本身也要防 terminate：
+                // - reserve 一次性分配，之后 emplace_back 不再触发 vector 扩容；
+                // - 线程创建可能抛 std::system_error（资源不足），此时已创建的 std::thread 仍是
+                //   joinable，vector 析构会直接 std::terminate → 所以先记 spawn_ok，循环后统一 join。
+                workers.reserve((size_t)nthr);
+                bool spawn_ok = true;
+                for (int t = 0; t < nthr; t++) {
+                    try {
+                        workers.emplace_back([&, t]() {
+                            // [P0-FIX 2026-12-05] 线程内异常若逃逸 → std::terminate（SIGABRT）。
+                            // 捕获后置 failed_atomic = true：与 process_tile 返回 false 完全同语义，
+                            // 主线程 join 后按既有逻辑返回 JNI_FALSE（不会误判成功）；
+                            // done_atomic 不再自增（该 tile 视为未完成），进度回调仍以 done/total 上报。
+                            try {
+                                for (int xi = t; xi < xtiles; xi += nthr) {
+                                    if (failed_atomic.load()) return;
+                                    if (!process_tile(s, (const unsigned char*)in_pixels, w, h, in_stride,
+                                            xi, yi, tile_nopad, (unsigned char*)out_pixels, out_stride)) {
+                                        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+                                            "tile(%d/%d,%d/%d) 失败", xi, xtiles, yi, ytiles);
+                                        failed_atomic = true;
+                                        return;
+                                    }
+                                    done_atomic++;
+                                }
+                            } catch (const std::bad_alloc&) {
+                                log_bad_alloc("session_process worker");
+                                failed_atomic = true;
+                            } catch (const std::exception& e) {
+                                log_std_exception("session_process worker", e);
+                                failed_atomic = true;
+                            } catch (...) {
+                                log_unknown_exception("session_process worker");
+                                failed_atomic = true;
+                            }
+                        });
+                    } catch (...) {
+                        __android_log_print(ANDROID_LOG_ERROR, "ReaScaleNcnn",
+                            "[P0-FIX] 并行 worker 创建失败（第 %d/%d 个），置 failed_atomic 安全失败", t, nthr);
+                        spawn_ok = false;
+                        break;
+                    }
+                }
+                if (!spawn_ok) failed_atomic = true;
+                for (auto& wkr : workers) { if (wkr.joinable()) wkr.join(); }
             }
-            for (auto& wkr : workers) wkr.join();
+            done_tiles = done_atomic.load();
+            if (on_progress != nullptr) {
+                env->CallVoidMethod(progress_listener, on_progress,
+                    (jfloat)done_tiles / (jfloat)total_tiles);
+            }
         }
-        done_tiles = done_atomic.load();
-        if (on_progress != nullptr) {
-            env->CallVoidMethod(progress_listener, on_progress,
-                (jfloat)done_tiles / (jfloat)total_tiles);
-        }
+
+        unlock_all();
+
+        if (failed_atomic.load()) return JNI_FALSE;
+        __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "process OK: %dx%d → %dx%d (%d tiles, par=%d)", w, h, w * sc, h * sc, xtiles * ytiles, par);
+        return JNI_TRUE;
+    } catch (const std::bad_alloc&) {
+        unlock_all();
+        log_bad_alloc("session_process");
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        unlock_all();
+        log_std_exception("session_process", e);
+        return JNI_FALSE;
+    } catch (...) {
+        unlock_all();
+        log_unknown_exception("session_process");
+        return JNI_FALSE;
     }
-
-    AndroidBitmap_unlockPixels(env, input_bmp);
-    AndroidBitmap_unlockPixels(env, output_bmp);
-
-    if (failed_atomic.load()) return JNI_FALSE;
-    __android_log_print(ANDROID_LOG_INFO, "ReaScaleNcnn", "process OK: %dx%d → %dx%d (%d tiles, par=%d)", w, h, w * sc, h * sc, xtiles * ytiles, par);
-    return JNI_TRUE;
 }
 
+// [P0-FIX 2026-12-05] 以下 set/get/destroy 全部套最外层 try/catch：
+// setter 无返回值（失败只记日志）；getter 异常时返回安全默认值（0）。
 static void session_set_scale(JNIEnv* env, jobject thiz, jlong handle, jint scale) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (s && scale > 0) s->scale = scale;
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (s && scale > 0) s->scale = scale;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_set_scale");
+    } catch (const std::exception& e) {
+        log_std_exception("session_set_scale", e);
+    } catch (...) {
+        log_unknown_exception("session_set_scale");
+    }
 }
 static void session_set_tile_size(JNIEnv* env, jobject thiz, jlong handle, jint tile) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (s && tile >= 32) s->tile_size = tile;
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (s && tile >= 32) s->tile_size = tile;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_set_tile_size");
+    } catch (const std::exception& e) {
+        log_std_exception("session_set_tile_size", e);
+    } catch (...) {
+        log_unknown_exception("session_set_tile_size");
+    }
 }
 static jint session_get_tile_size(JNIEnv* env, jobject thiz, jlong handle) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    return s ? s->tile_size : 0;
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        return s ? s->tile_size : 0;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_get_tile_size");
+        return 0;
+    } catch (const std::exception& e) {
+        log_std_exception("session_get_tile_size", e);
+        return 0;
+    } catch (...) {
+        log_unknown_exception("session_get_tile_size");
+        return 0;
+    }
 }
 static void session_set_prepadding(JNIEnv* env, jobject thiz, jlong handle, jint pad) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (s && pad >= 0) s->prepadding = pad;
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (s && pad >= 0) s->prepadding = pad;
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_set_prepadding");
+    } catch (const std::exception& e) {
+        log_std_exception("session_set_prepadding", e);
+    } catch (...) {
+        log_unknown_exception("session_set_prepadding");
+    }
 }
 static void session_set_num_threads(JNIEnv* env, jobject thiz, jlong handle, jint threads) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    // [FIX 2026-08-16] 同时更新 net.opt，让推理实际使用该线程数
-    if (s && threads > 0) {
-        s->num_threads = threads < 5 ? threads : 4;
-        s->net.opt.num_threads = s->num_threads;
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        // [FIX 2026-08-16] 同时更新 net.opt，让推理实际使用该线程数
+        if (s && threads > 0) {
+            s->num_threads = threads < 5 ? threads : 4;
+            s->net.opt.num_threads = s->num_threads;
+        }
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_set_num_threads");
+    } catch (const std::exception& e) {
+        log_std_exception("session_set_num_threads", e);
+    } catch (...) {
+        log_unknown_exception("session_set_num_threads");
     }
 }
 static void session_destroy(JNIEnv* env, jobject thiz, jlong handle) {
     (void)env; (void)thiz;
-    Session* s = reinterpret_cast<Session*>(handle);
-    if (s) { s->net.clear(); delete s; }
+    // [P0-FIX 2026-12-05] 析构路径绝不抛异常（net.clear 释放 Vulkan 资源时可能失败）
+    try {
+        Session* s = reinterpret_cast<Session*>(handle);
+        if (s) destroy_session(s);
+    } catch (const std::bad_alloc&) {
+        log_bad_alloc("session_destroy");
+    } catch (const std::exception& e) {
+        log_std_exception("session_destroy", e);
+    } catch (...) {
+        log_unknown_exception("session_destroy");
+    }
 }
 
 static JNINativeMethod gMethods[] = {

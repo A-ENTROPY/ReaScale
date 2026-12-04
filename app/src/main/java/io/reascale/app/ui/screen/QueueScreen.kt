@@ -1,5 +1,10 @@
 package io.reascale.app.ui.screen
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -33,6 +38,8 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -43,16 +50,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -92,6 +103,8 @@ fun QueueScreen(
     val list by jobs.collectAsStateWithLifecycle()
     val app = ReaScaleApp.get()
     val scope = rememberCoroutineScope()
+    // [P1-5 2026-12-05] "清空队列"不可撤销：先弹二次确认，确认后才真正 clearAll
+    var showClearAllConfirm by remember { mutableStateOf(false) }
 
     // [PERF 2026-08-26] 单次遍历分组（旧实现 4 次全量 filter，万张时每次发射 4×N）
     val groups = remember(list) {
@@ -155,8 +168,15 @@ fun QueueScreen(
                 contentPadding = PaddingValues(vertical = Spacing.md)
             ) {
             item {
+                // [P1-4 2026-12-05] 进度分母排除"已取消"（含 RETRY_WAIT 视为会跑）：
+                // 原来用 list.size 当分母，取消项永远完不成 → 进度卡死在 100% 以下
+                val counted = list.count {
+                    it.status == JobStatus.COMPLETED || it.status == JobStatus.FAILED ||
+                        it.status == JobStatus.RETRY_WAIT || it.status == JobStatus.RUNNING ||
+                        it.status == JobStatus.PENDING
+                }
                 QueueSummaryCard(
-                    total = list.size,
+                    total = counted,
                     running = running.size,
                     pending = pending.size,
                     done = done.size
@@ -177,7 +197,8 @@ fun QueueScreen(
                         app.queueRunner.start()
                     },
                     onClear = { scope.launch { app.queueManager.clearFinished() } },
-                    onClearAll = { scope.launch { app.queueManager.clearAll() } }
+                    // [P1-5 2026-12-05] 不再直接清空：先弹二次确认
+                    onClearAll = { showClearAllConfirm = true }
                 )
             }
 
@@ -229,6 +250,29 @@ fun QueueScreen(
                     .width(14.dp)
             )
         } // Box end
+    }
+
+    // [P1-5 2026-12-05] 清空队列二次确认：红色确认按钮，取消/返回都不动数据
+    if (showClearAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirm = false },
+            title = { Text("清空全部任务？") },
+            text = { Text("将删除队列中 ${list.size} 个任务（含未完成的），此操作不可撤销") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearAllConfirm = false
+                        scope.launch { app.queueManager.clearAll() }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) { Text("清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllConfirm = false }) { Text("取消") }
+            }
+        )
     }
 }
 
@@ -303,8 +347,10 @@ private fun QueueSummaryCard(total: Int, running: Int, pending: Int, done: Int) 
                 }
             }
             Spacer(Modifier.height(Spacing.sm))
+            // [P1-4 2026-12-05] 分母为 0 时进度取 0，否则钳到 0..1（total 已排除取消项）
+            val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
             LinearProgressIndicator(
-                progress = { done.toFloat() / total.coerceAtLeast(1) },
+                progress = { fraction },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
@@ -410,8 +456,30 @@ private fun PendingJobCard(j: ImageJob, onRemove: (String) -> Unit) {
 
 @Composable
 private fun DoneJobCard(j: ImageJob, onRemove: (String) -> Unit) {
+    val context = LocalContext.current
+    // [P0-FIX 2026-12-05] 成品可点开：outputUri 为空（老任务/未回填）时不响应点击
+    val hasOutput = j.outputUri.isNotBlank()
     Card(
-        modifier = Modifier.fillMaxWidth().clickable { /* TODO: 打开输出图 */ },
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (!hasOutput) Modifier
+                else Modifier.clickable {
+                    // [P0-FIX 2026-12-05] 交给系统看图器；内容 Uri 必须带临时读权限
+                    try {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(Uri.parse(j.outputUri), "image/*")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                        )
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(context, "未找到可打开图片的应用，可到相册查看", Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) {
+                        Toast.makeText(context, "未找到可打开图片的应用，可到相册查看", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ),
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer

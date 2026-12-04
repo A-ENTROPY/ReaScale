@@ -1,6 +1,9 @@
 package io.reascale.app.ui.screen
 
+import android.net.Uri
+
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,14 +25,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QueuePlayNext
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -38,16 +44,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
 import io.reascale.app.R
+import io.reascale.app.ReaScaleApp
+import io.reascale.app.data.ImageJob
 import io.reascale.app.data.JobStatus
 import io.reascale.app.ui.theme.Spacing
 
@@ -71,9 +84,14 @@ fun HomeScreen(
     onOpenSettings: () -> Unit
 ) {
     val jobs by queueJobs.collectAsStateWithLifecycle()
-    val pending = jobs.count { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
+    val app = ReaScaleApp.get()
+    // [P0-FIX 2026-12-05] 原先 PENDING 与 RUNNING 合并成一个 pending，只排队也显示"运行中"（说谎）
+    val running = jobs.count { it.status == JobStatus.RUNNING }
+    val pending = jobs.count { it.status == JobStatus.PENDING }
     val total = jobs.size
     val completed = jobs.count { it.status == JobStatus.COMPLETED }
+    // [P1-4 2026-12-05] 进度分母排除"已取消"，否则分母永远含不吃掉的任务 → 到不了 100%
+    val progressTotal = jobs.count { it.status != JobStatus.CANCELLED }
 
     Column(
         modifier = Modifier
@@ -100,9 +118,15 @@ fun HomeScreen(
         // 队列进度卡
         if (total > 0) {
             QueueProgressCard(
-                total = total,
+                total = progressTotal,
                 completed = completed,
-                pending = pending
+                running = running,
+                pending = pending,
+                // [P0-FIX 2026-12-05] 与队列页"全部开始"一致：先打开处理开关再启动执行器
+                onStartProcessing = {
+                    app.setProcessingEnabled(true)
+                    app.queueRunner.start()
+                }
             )
         }
 
@@ -115,7 +139,8 @@ fun HomeScreen(
             ) {
                 // [FIX] 用 job.id 做稳定 key，任务重排/删除时缩略图不错位复用
                 items(jobs.takeLast(8).reversed(), key = { it.id }) { job ->
-                    RecentThumbnail(job.sourceDisplayName, job.status)
+                    // [P0-FIX 2026-12-05] 真实缩略图 + 点击跳队列页
+                    RecentThumbnail(job = job, onClick = onOpenQueue)
                 }
             }
         }
@@ -297,7 +322,13 @@ private fun PrimaryActionButton(
  * 队列进度卡：圆角 + 渐变背景 + 进度条
  */
 @Composable
-private fun QueueProgressCard(total: Int, completed: Int, pending: Int) {
+private fun QueueProgressCard(
+    total: Int,
+    completed: Int,
+    running: Int,
+    pending: Int,
+    onStartProcessing: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -314,8 +345,12 @@ private fun QueueProgressCard(total: Int, completed: Int, pending: Int) {
             ) {
                 Column {
                     Text(
-                        text = if (pending > 0) stringResource(R.string.queue_running)
-                               else stringResource(R.string.queue_idle),
+                        // [P0-FIX 2026-12-05] 真实三态：真在跑 / 只排队 / 空闲（原先排队也叫"运行中"）
+                        text = when {
+                            running > 0 -> "正在处理"
+                            pending > 0 -> "$pending 项等待开始"
+                            else -> stringResource(R.string.queue_idle)
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -347,37 +382,65 @@ private fun QueueProgressCard(total: Int, completed: Int, pending: Int) {
                     .height(6.dp)
                     .clip(RoundedCornerShape(3.dp)),
             )
+            // [P0-FIX 2026-12-05] 只有排队、没有在跑 → 给一个"开始处理"主按钮（原先只能干等）
+            if (running == 0 && pending > 0) {
+                Spacer(Modifier.height(Spacing.sm))
+                FilledTonalButton(onClick = onStartProcessing, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(Spacing.xs))
+                    Text("开始处理", style = MaterialTheme.typography.labelLarge)
+                }
+            }
         }
     }
 }
 
 /**
- * 最近任务缩略图（带状态点）
+ * 最近任务缩略图（Coil 真图 + 状态角标）
  */
 @Composable
-private fun RecentThumbnail(name: String, status: JobStatus) {
-    val color = when (status) {
+private fun RecentThumbnail(job: ImageJob, onClick: () -> Unit) {
+    val color = when (job.status) {
         JobStatus.COMPLETED -> MaterialTheme.colorScheme.tertiary
         JobStatus.RUNNING -> MaterialTheme.colorScheme.primary
         JobStatus.FAILED, JobStatus.CANCELLED -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.outline
     }
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.size(80.dp)
+    // [P0-FIX 2026-12-05] 原实现只画 name.take(6) 文字 + 色点（假缩略图）；
+    // 现用 Coil3 加载 sourceUri 真图，加载失败显示 BrokenImage 图标占位
+    var loadFailed by remember(job.id) { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .size(80.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .clickable(onClick = onClick)
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = name.take(6),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(Modifier.height(4.dp))
-                Surface(shape = CircleShape, color = color, modifier = Modifier.size(8.dp)) {}
-            }
+        AsyncImage(
+            model = job.sourceUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) },
+            contentDescription = job.sourceDisplayName,
+            contentScale = ContentScale.Crop,
+            onError = { loadFailed = true },
+            modifier = Modifier.fillMaxSize()
+        )
+        if (loadFailed) {
+            Icon(
+                Icons.Outlined.BrokenImage,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.align(Alignment.Center).size(28.dp)
+            )
         }
+        // 状态角标（右下角，描边保证压在图上也看得清）
+        Surface(
+            shape = CircleShape,
+            color = color,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(5.dp)
+                .size(10.dp)
+                .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape)
+        ) {}
     }
 }
 
