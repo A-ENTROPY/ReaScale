@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ColorLens
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Help
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhotoCamera
@@ -280,7 +281,24 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                     icon = Icons.Outlined.Code,
                     title = stringResource(R.string.settings_github),
                     subtitle = "开源项目（查看源码）",
-                    onClick = { openUrl(context, "https://github.com/search?q=reascale") }
+                    // [FIX 2026-12-05] 原链接是 github.com/search?q=reascale（搜索页，等于假链接），
+                    // 换成真实仓库地址
+                    onClick = { openUrl(context, "https://github.com/A-ENTROPY/ReaScale") }
+                )
+                SettingsDivider()
+                // [COMPLIANCE 2026-12-05] Play 的 Data safety 表单强制要求隐私政策 URL，
+                // 且要求应用内也能打开（"User Data policy → privacy policy in-app"）。
+                // 本应用无网络权限、完全本地处理，政策内容与实现一致（见仓库 PRIVACY.md）。
+                SettingsLinkItem(
+                    icon = Icons.Outlined.Info,
+                    title = "隐私政策",
+                    subtitle = "完全离线 · 不收集任何数据",
+                    onClick = {
+                        openUrl(
+                            context,
+                            "https://github.com/A-ENTROPY/ReaScale/blob/master/PRIVACY.md"
+                        )
+                    }
                 )
                 SettingsDivider()
                 SettingsLinkItem(

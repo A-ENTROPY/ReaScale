@@ -5,38 +5,33 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -45,32 +40,37 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.reascale.app.debug.LogBus
+import io.reascale.app.ui.components.AppDivider
+import io.reascale.app.ui.components.ReaScaleCard
+import io.reascale.app.ui.components.warningColor
+import io.reascale.app.ui.theme.Sizes
+import io.reascale.app.ui.theme.Spacing
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * 调试日志查看器（2026-08-02 P0 排查专用）
+ * 调试日志查看器。
  *
- * 入口：Settings → "调试日志"
+ * [DS 2026-12-05] 无障碍与可读性整改：
+ * 1. emoji（📋 / 📭）冒充图标 → Material 图标
+ * 2. 硬编码 `.sp`（10/11sp）与裸 hex 色（#F59E0B / #EF4444）→ 语义色 + 字体令牌
+ *    （原 WARN 色在浅色主题下对白底仅 2.15:1，远低于 WCAG AA 的 4.5:1）
+ * 3. 固定列宽 width(86/14/110.dp) 在系统字体放大到 2.0 时必然截断
+ *    → 改为「首行 元信息 + 次行 消息」两行自适应布局，不再按像素切列
+ * 4. 复制原先只有长按一条手势路径（TalkBack 不可达）
+ *    → 每行追加一个可聚焦的"复制"图标按钮，同时保留长按
  *
- * 功能：
- * - 实时显示 LogBus 收集的所有日志（按时间倒序）
- * - 自动滚动到底部（除非用户向上滚）
- * - 顶部操作栏：复制全部 / 分享 / 清空 / 刷新
- * - 长按单条日志复制该条
- * - 日志等级染色：E 红 / W 黄 / I 蓝 / D 灰
+ * 功能与数据层未改动：仍是 LogBus.entries 的倒序展示 + 顶部复制/分享/清空。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,7 +86,6 @@ fun LogViewerScreen(onBack: () -> Unit) {
 
     // 自动滚动到顶（最新的）—— 仅当用户仍停留在顶部附近时
     // [FIX] 原实现无条件 animateScrollToItem(0)：用户翻看历史日志时每次新日志都被拉回顶部
-    // 现在检查 firstVisibleItemIndex：用户已向下翻看（index > 1）则不动
     LaunchedEffect(entries.size) {
         if (entries.isNotEmpty() && listState.firstVisibleItemIndex <= 1) {
             listState.scrollToItem(0)
@@ -108,7 +107,10 @@ fun LogViewerScreen(onBack: () -> Unit) {
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Outlined.ArrowBack, contentDescription = "返回")
+                        Icon(
+                            Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "返回"
+                        )
                     }
                 },
                 actions = {
@@ -144,69 +146,80 @@ fun LogViewerScreen(onBack: () -> Unit) {
                 .fillMaxSize()
                 .padding(inner)
         ) {
-            // 操作提示卡
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                ),
-                shape = RoundedCornerShape(8.dp)
+            // 操作提示卡（emoji → 图标）
+            ReaScaleCard(
+                modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                containerColor = MaterialTheme.colorScheme.primaryContainer
             ) {
-                Column(modifier = Modifier.padding(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Outlined.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(Sizes.IconRegular)
+                    )
+                    Spacer(Modifier.size(Spacing.sm))
                     Text(
-                        "📋 把这里的内容复制后发给开发者",
+                        "把这里的内容复制后发给开发者",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
-                    Spacer(Modifier.size(4.dp))
-                    Text(
-                        "点击右上角 📋 复制全部，或长按单条复制该条。路径：" + (LogBus.sinkFilePath() ?: "（未落盘）"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
                 }
+                Spacer(Modifier.height(Spacing.xs))
+                Text(
+                    "点右上角复制全部，或点单条右侧的复制按钮。路径：" +
+                        (LogBus.sinkFilePath() ?: "（未落盘）"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
             }
 
             if (reversed.isEmpty()) {
-                Box(
+                // 空态：图标 + 一句价值 + 说明（原来是 48sp 的 📭 emoji）
+                Column(
                     modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("📭", fontSize = 48.sp)
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            "暂无日志",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            "选一张图并开始放大，日志会实时显示在这里",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Icon(
+                        Icons.Outlined.Terminal,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(Sizes.IconLarge)
+                    )
+                    Spacer(Modifier.height(Spacing.sm))
+                    Text(
+                        "暂无日志",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "选一张图并开始放大，日志会实时显示在这里",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             } else {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.surface),
-                    reverseLayout = false
+                        .background(MaterialTheme.colorScheme.surface)
                 ) {
                     // [FIX] key 改用索引：原 ts*31+hashCode 会碰撞（同毫秒多条相同消息）
                     // LogBus 是 FIFO 只增列表，索引在列表生命周期内稳定
                     itemsIndexed(reversed) { index, entry ->
-                        LogRow(entry = entry, onLongClick = {
-                            val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.ts))
-                            val text = "$ts ${entry.level.tag}/${entry.tag}: ${entry.message}"
-                            copyToClipboard(ctx, text, "单条日志")
-                            Toast.makeText(ctx, "已复制", Toast.LENGTH_SHORT).show()
-                        })
+                        LogRow(
+                            entry = entry,
+                            onLongClick = {
+                                copyEntry(ctx, entry)
+                            },
+                            onCopyClick = {
+                                copyEntry(ctx, entry)
+                            }
+                        )
+                        if (index < reversed.lastIndex) AppDivider()
                     }
                 }
             }
@@ -214,81 +227,92 @@ fun LogViewerScreen(onBack: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** 复制单条日志（长按与显式按钮共用）。 */
+private fun copyEntry(ctx: Context, entry: LogBus.Entry) {
+    val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.ts))
+    val text = "$ts ${entry.level.tag}/${entry.tag}: ${entry.message}"
+    copyToClipboard(ctx, text, "单条日志")
+    Toast.makeText(ctx, "已复制", Toast.LENGTH_SHORT).show()
+}
+
+/**
+ * 单条日志：两行自适应布局。
+ *
+ * 第一行（元信息）：时间 · 等级 · tag —— 用 weight 分配，不写死像素宽度，
+ *   因此 fontScale 放大后只会换行/省略，不会横向溢出截断。
+ * 第二行：消息正文（占满整行，等宽字体便于对齐堆栈）。
+ */
 @Composable
-private fun LogRow(entry: LogBus.Entry, onLongClick: () -> Unit) {
-    val color = when (entry.level) {
+private fun LogRow(
+    entry: LogBus.Entry,
+    onLongClick: () -> Unit,
+    onCopyClick: () -> Unit,
+) {
+    // 等级色：走语义色（原裸 hex 在浅色主题下对比度不足）
+    val levelColor = when (entry.level) {
         LogBus.Level.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
         LogBus.Level.INFO -> MaterialTheme.colorScheme.onSurface
-        LogBus.Level.WARN -> Color(0xFFF59E0B)
-        LogBus.Level.ERROR -> Color(0xFFEF4444)
+        LogBus.Level.WARN -> warningColor()
+        LogBus.Level.ERROR -> MaterialTheme.colorScheme.error
     }
     val ts = remember(entry.ts) {
         SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.ts))
     }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = Color.Transparent
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pointerInput(entry.ts, entry.message) {
+                detectTapGestures(onLongPress = { onLongClick() })
+            }
+            .padding(horizontal = Spacing.sm, vertical = Spacing.xs + Spacing.xxs),
+        verticalAlignment = Alignment.Top
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 3.dp)
-                .androidx_compose_foundation_clickable_no_indication(onLongClick),
-            verticalAlignment = Alignment.Top
-        ) {
-            // 时间戳
-            Text(
-                text = ts,
-                style = MaterialTheme.typography.labelSmall.copy(
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+            ) {
+                Text(
+                    text = ts,
+                    style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.width(86.dp)
-            )
-            // 等级
-            Text(
-                text = entry.level.tag,
-                style = MaterialTheme.typography.labelSmall.copy(
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = entry.level.tag,
+                    style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
-                ),
-                color = color,
-                modifier = Modifier.width(14.dp)
-            )
-            // tag
-            Text(
-                text = entry.tag,
-                style = MaterialTheme.typography.labelSmall.copy(
+                    color = levelColor
+                )
+                Text(
+                    text = entry.tag,
+                    style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
-                ),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.width(110.dp)
-            )
-            // 消息
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
             Text(
                 text = entry.message,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                ),
-                color = color,
-                modifier = Modifier.weight(1f)
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = levelColor
+            )
+        }
+        // 显式复制按钮：给 TalkBack / 不便长按的用户一条可达路径
+        IconButton(onClick = onCopyClick) {
+            Icon(
+                Icons.Outlined.ContentCopy,
+                contentDescription = "复制这条日志",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(Sizes.IconSmall)
             )
         }
     }
-}
-
-// 长按检测（不依赖 combinedClickable，更稳）
-private fun Modifier.androidx_compose_foundation_clickable_no_indication(
-    onLongClick: () -> Unit
-): Modifier = this.pointerInput(Unit) {
-    detectTapGestures(
-        onLongPress = { onLongClick() }
-    )
 }
 
 private fun copyToClipboard(ctx: Context, text: String, label: String) {
