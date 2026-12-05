@@ -123,7 +123,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        installCrashLogger()
+        // [2026-12-06] 崩溃捕获已上移到 Application 层（CrashReporter，含日志快照 + 落盘），
+        // 这里原有的 installCrashLogger 只打 logcat，已删除避免重复安装 handler。
 
         Log.i("MainActivity", "onCreate start")
 
@@ -593,14 +594,7 @@ class MainActivity : ComponentActivity() {
         kotlinx.coroutines.flow.flowOf(AppSettings())
     }
 
-    /**
-     * 全局未捕获异常兜底：把崩溃打到 logcat，避免 ANR 静默
-     */
-    private fun installCrashLogger() {
-        val prev = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            Log.e("ReaScaleCrash", "uncaught exception on thread ${t.name}", e)
-            prev?.uncaughtException(t, e)
-        }
-    }
+    // [2026-12-06] installCrashLogger 已移除：崩溃捕获统一由
+    // io.reascale.app.core.diagnostics.CrashReporter 在 Application.onCreate 安装
+    // （落盘 + 崩溃前日志快照 + 保留最近 10 份 + 可复制分享），比只打 logcat 有实际价值。
 }

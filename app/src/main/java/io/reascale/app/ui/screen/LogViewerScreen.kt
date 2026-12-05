@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.reascale.app.core.diagnostics.CrashReporter
 import io.reascale.app.debug.LogBus
 import io.reascale.app.ui.components.AppDivider
 import io.reascale.app.ui.components.ReaScaleCard
@@ -79,6 +81,9 @@ fun LogViewerScreen(onBack: () -> Unit) {
     val entries by LogBus.entries.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
+    // [2026-12-06] 已落盘的崩溃报告份数（进入页面时读一次，避免每帧扫目录）
+    val crashCount = remember(ctx) { CrashReporter.count(ctx) }
+
     // 倒序展示：最新在顶部
     val reversed by remember(entries) {
         derivedStateOf { entries.reversed() }
@@ -99,7 +104,8 @@ fun LogViewerScreen(onBack: () -> Unit) {
                     Column {
                         Text("调试日志", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "${entries.size} 条 · ${if (LogBus.sinkFilePath() != null) "已落盘" else "内存"}",
+                            "${entries.size} 条 · ${if (LogBus.sinkFilePath() != null) "已落盘" else "内存"}" +
+                                if (crashCount > 0) " · 崩溃报告 $crashCount" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -114,6 +120,24 @@ fun LogViewerScreen(onBack: () -> Unit) {
                     }
                 },
                 actions = {
+                    // [2026-12-06] 崩溃报告：把落盘的未捕获异常（含崩溃前最后一段日志）
+                    // 一键复制给开发者。此前线上崩溃全盲（只有 logcat）。
+                    IconButton(onClick = {
+                        val text = CrashReporter.snapshot(ctx)
+                        copyToClipboard(ctx, text, "崩溃报告")
+                        Toast.makeText(
+                            ctx,
+                            if (crashCount > 0) "已复制 $crashCount 份崩溃报告" else "没有崩溃报告",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }) {
+                        Icon(
+                            Icons.Outlined.BugReport,
+                            contentDescription = "复制崩溃报告",
+                            tint = if (crashCount > 0) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = {
                         val text = LogBus.snapshotText()
                         copyToClipboard(ctx, text, "调试日志全部内容")

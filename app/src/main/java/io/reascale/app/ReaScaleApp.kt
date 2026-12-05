@@ -119,6 +119,11 @@ class ReaScaleApp : Application() {
         // === 初始化日志总线（必须在所有日志之前）===
         LogBus.setSinkDir(java.io.File(filesDir, "debug_logs"))
         LogBus.installCrashCapture() // 挂全局崩溃捕获 + logcat 镜像
+        // [2026-12-06] 崩溃可见性：把未捕获异常落盘（含崩溃前最后一段日志），
+        // 用户可在「调试日志」页一键复制给开发者。此前只有 logcat，线上崩溃全盲。
+        // 注意：必须在 LogBus.setSinkDir 之后安装，报告里才能带上日志快照。
+        runCatching { io.reascale.app.core.diagnostics.CrashReporter.install(this) }
+            .onFailure { android.util.Log.e("ReaScaleApp", "CrashReporter install failed", it) }
         val vn = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
             .getOrNull() ?: "?"
         LogBus.i("ReaScaleApp", "=== APP START === packageName=$packageName, versionName=$vn, modelsDir=${filesDir}/engines/models")
