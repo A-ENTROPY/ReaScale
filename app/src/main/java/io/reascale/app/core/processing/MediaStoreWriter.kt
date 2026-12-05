@@ -38,7 +38,9 @@ import java.io.FileOutputStream
  */
 object MediaStoreWriter {
 
-    private const val ALBUM_NAME = "ReaScale"
+    // [2026-12-06] private -> internal：OutputHygiene（孤儿 pending 清理）需要同一相册目录名，
+    // 集中定义避免两处字符串漂移
+    internal const val ALBUM_NAME = "ReaScale"
 
     /**
      * 把 bitmap 编码并写入目标位置

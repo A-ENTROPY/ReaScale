@@ -270,6 +270,15 @@ class MainActivity : ComponentActivity() {
             Log.e("MainActivity", "register file picker failed", t)
         }
 
+        // [2026-12-06] 输出卫生：清理上次进程被杀时遗留的 MediaStore 孤儿 pending 记录。
+        // 那些文件对用户不可见却占空间（IS_PENDING=1 永远没被置 0）。只在本应用可见范围内操作，
+        // 且放在冷启动、后台线程执行，不影响首帧。
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                io.reascale.app.core.processing.OutputHygiene.cleanStalePending(this@MainActivity)
+            }.onFailure { Log.w("MainActivity", "pending cleanup failed", it) }
+        }
+
         // [P0-A 2026-12-05] 冷启动续跑：进程被杀/重启后，若上次处于"处理中"状态
         // (processingEnabled == true) 且队列仍有未完成任务，自动恢复调度，
         // 不必等用户切到"队列"页手点"全部开始"。
