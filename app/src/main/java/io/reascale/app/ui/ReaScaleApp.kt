@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -82,8 +83,11 @@ fun ReaScaleApp(
     val isResultRoute = currentRoute?.startsWith("result/") == true
 
     val app = ReaScaleApp.get()
-    val queueJobs = app.queueManager.jobs
-    val scope = rememberCoroutineScope()
+    // [2026-12-06] 队列状态容器（单向数据流）：页面只读 uiState，动作走 ViewModel 方法，
+    // 不再各自 collect StateFlow / 直连 QueueManager、QueueRunner 单例。
+    val queueViewModel: io.reascale.app.ui.viewmodel.QueueViewModel =
+        androidx.lifecycle.viewmodel.compose.viewModel()
+    val queueState by queueViewModel.uiState.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -121,7 +125,7 @@ fun ReaScaleApp(
         ) {
             composable(Tab.Home.route) {
                 HomeScreen(
-                    queueJobs = queueJobs,
+                    uiState = queueState,
                     onPickImages = pickImages,
                     onOpenQueue = { navController.navigate(Tab.Queue.route) },
                     onOpenEngines = { navController.navigate(Tab.Engines.route) },
@@ -130,7 +134,7 @@ fun ReaScaleApp(
             }
             composable(Tab.Queue.route)    {
                 QueueScreen(
-                    jobs = queueJobs,
+                    viewModel = queueViewModel,
                     onPickImages = pickMore,
                     // [P0 2026-12-05] 已完成卡片 → 应用内「处理结果 · 前后对比页」
                     onOpenResult = { jobId -> navController.navigate("result/$jobId") }
@@ -223,69 +227,33 @@ fun handlePickedImages(
     targetScale: Int,
     settings: io.reascale.app.data.AppSettings = io.reascale.app.data.AppSettings()
 ) {
-    try {
-        val app = ReaScaleApp.get()
-        val scope = app.appScope
-        scope.launch(Dispatchers.IO) {
-            try {
-                // [CRASH-FIX 2026-08-29] 惰性入队：选图返回瞬间零重活（不 probe/不 query），
-                // 只创建 ImageJob 对象 → 进程迅速恢复前台不被系统杀。
-                // 尺寸/元数据由 QueueRunner worker 开始处理时补全（update job）。
-                fun buildJob(uri: Uri): ImageJob {
-                    val displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "image"
-                    return ImageJob(
-                        id = "",
-                        sourceUri = uri.toString(),
-                        sourceDisplayName = displayName,
-                        sourceSizeBytes = 0L,
-                        sourceWidth = 0,
-                        sourceHeight = 0,
-                        engineId = engineId,
-                        upscalePlan = UpscalePlan(targetScale = targetScale),
-                        encodeOptions = settings.encodeOptions
-                    )
-                }
-
-                val batch = mutableListOf<ImageJob>()
-                for (uri in uris) {
-                    batch.add(buildJob(uri))
-                    if (batch.size >= BATCH_SIZE) {
-                        app.queueManager.enqueueAll(batch.toList())
-                        batch.clear()
+    // [2026-12-06] 业务逻辑已下沉到 data/JobEnqueuer（构造 Job / 批量入队 / 打开处理开关 / 启动处理）。
+    // 这里只保留 UI 侧职责：触发用例 + 给用户可见反馈（Toast）。
+    // 这样 MainActivity 各处入口只需调用本函数，不再各自复制"读设置→解析引擎→算倍率→入队"。
+    val app = runCatching { ReaScaleApp.get() }.getOrNull() ?: return
+    app.appScope.launch {
+        runCatching {
+            io.reascale.app.data.JobEnqueuer.enqueueUris(
+                context = context,
+                uris = uris,
+                engineId = engineId,
+                targetScale = targetScale,
+                settings = settings,
+            )
+        }.onSuccess { n ->
+            if (n > 0) {
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        android.widget.Toast.makeText(
+                            context.applicationContext,
+                            "已加入 $n 张，正在处理",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
-                if (batch.isNotEmpty()) {
-                    app.queueManager.enqueueAll(batch.toList())
-                }
-
-                // [P0-A 2026-12-05] 漏斗断裂修复：入队成功后自动开始处理 + 给用户可见反馈。
-                // 原实现只 enqueueAll：既不打开 processingEnabled（默认 false），也不启动调度，
-                // 用户必须自己切到"队列"页再点"全部开始" → 选完图"毫无反应"。
-                if (uris.isNotEmpty()) {
-                    // ① 打开处理开关（Application 门控：QueueScreen / QueueResumeWorker 共用同一开关）
-                    runCatching { app.setProcessingEnabled(true) }
-                        .onFailure { android.util.Log.e("handlePickedImages", "setProcessingEnabled failed", it) }
-                    // ② 切主线程启动调度（start() 幂等，重复调用安全）
-                    withContext(Dispatchers.Main) {
-                        runCatching { app.queueRunner.start() }
-                            .onFailure { android.util.Log.e("handlePickedImages", "queueRunner.start failed", it) }
-                        // ③ 用户可见反馈（Toast 必须在有 Looper 的线程）
-                        runCatching {
-                            android.widget.Toast.makeText(
-                                context.applicationContext,
-                                "已加入 ${uris.size} 张，正在处理",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-            } catch (t: Throwable) {
-                android.util.Log.e("handlePickedImages", "batch failed", t)
             }
+        }.onFailure {
+            android.util.Log.e("handlePickedImages", "enqueue failed", it)
         }
-    } catch (t: Throwable) {
-        android.util.Log.e("handlePickedImages", "launch failed", t)
     }
 }
-
-private const val BATCH_SIZE = 128

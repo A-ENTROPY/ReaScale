@@ -88,21 +88,22 @@ import io.reascale.app.ui.theme.Spacing
  */
 @Composable
 fun HomeScreen(
-    queueJobs: kotlinx.coroutines.flow.StateFlow<List<io.reascale.app.data.ImageJob>>,
+    // [2026-12-06] 队列状态改由 ViewModel 产出的 QueueUiState 提供（单一数据源 + 预计算计数），
+    // 页面不再直接 collect StateFlow、也不再自己遍历 jobs 算 running/pending/total。
+    uiState: io.reascale.app.ui.QueueUiState,
     onPickImages: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenEngines: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val jobs by queueJobs.collectAsStateWithLifecycle()
+    val jobs = uiState.jobs
     val app = ReaScaleApp.get()
-    // [P0-FIX 2026-12-05] 原先 PENDING 与 RUNNING 合并成一个 pending，只排队也显示"运行中"（说谎）
-    val running = jobs.count { it.status == JobStatus.RUNNING }
-    val pending = jobs.count { it.status == JobStatus.PENDING }
+    val running = uiState.running.size
+    val pending = uiState.pending.size
     val total = jobs.size
-    val completed = jobs.count { it.status == JobStatus.COMPLETED }
-    // [P1-4 2026-12-05] 进度分母排除"已取消"，否则分母永远含不吃掉的任务 → 到不了 100%
-    val progressTotal = jobs.count { it.status != JobStatus.CANCELLED }
+    val completed = uiState.done.size
+    // 进度分母排除"已取消"（UiState 已按此口径预计算）
+    val progressTotal = uiState.progressTotal
 
     Column(
         modifier = Modifier

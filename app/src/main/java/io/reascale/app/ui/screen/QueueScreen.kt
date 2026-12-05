@@ -106,14 +106,14 @@ private class JobGroups(
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun QueueScreen(
-    jobs: kotlinx.coroutines.flow.StateFlow<List<ImageJob>>,
+    // [2026-12-06] 状态与动作统一收进 ViewModel（评审 E4：UI 不再直连 QueueManager/QueueRunner 单例）
+    viewModel: io.reascale.app.ui.viewmodel.QueueViewModel,
     onPickImages: () -> Unit,
     // [P0 2026-12-05] 打开处理结果对比页（由 ReaScaleApp 传入 navigate("result/{jobId}")）
     onOpenResult: (String) -> Unit = {}
 ) {
-    val list by jobs.collectAsStateWithLifecycle()
-    val app = ReaScaleApp.get()
-    val scope = rememberCoroutineScope()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val list = state.jobs
     // [P1-5 2026-12-05] "清空队列"不可撤销：先弹二次确认，确认后才真正 clearAll
     var showClearAllConfirm by remember { mutableStateOf(false) }
 
@@ -137,7 +137,7 @@ fun QueueScreen(
     val pending = groups.pending
     val done = groups.done
     val failed = groups.failed
-    val isRunnerRunning by app.queueRunner.isRunning.collectAsStateWithLifecycle()
+    val isRunnerRunning = state.isRunning
 
     Scaffold(
         topBar = {
@@ -213,15 +213,9 @@ fun QueueScreen(
                 GlobalActions(
                     canPause = isRunnerRunning,
                     canStart = !isRunnerRunning && pending.isNotEmpty(),
-                    onPause = {
-                        app.setProcessingEnabled(false)
-                        scope.launch { app.queueRunner.pause() }
-                    },
-                    onStart = {
-                        app.setProcessingEnabled(true)
-                        app.queueRunner.start()
-                    },
-                    onClear = { scope.launch { app.queueManager.clearFinished() } },
+                    onPause = { viewModel.pause() },
+                    onStart = { viewModel.startProcessing() },
+                    onClear = { viewModel.clearFinished() },
                     // [P1-5 2026-12-05] 不再直接清空：先弹二次确认
                     onClearAll = { showClearAllConfirm = true }
                 )
@@ -238,8 +232,8 @@ fun QueueScreen(
                 items(running, key = { it.id }) { j ->
                     RunningJobCard(
                         j,
-                        onCancel = { id -> app.queueRunner.cancelJob(id) },
-                        onRemove = { id -> scope.launch { app.queueManager.remove(id) } }
+                        onCancel = { id -> viewModel.cancelJob(id) },
+                        onRemove = { id -> viewModel.removeJob(id) }
                     )
                 }
             }
@@ -254,7 +248,7 @@ fun QueueScreen(
                 // [UX-FIX 2026-08-29] 全量渲染：有多少显示多少（LazyColumn 惰性组合，
                 // 只布局可见项；万项列表实际成本 = 可见项，与折叠渲染无异）
                 items(pending, key = { it.id }) { j ->
-                    PendingJobCard(j, onRemove = { id -> scope.launch { app.queueManager.remove(id) } })
+                    PendingJobCard(j, onRemove = { id -> viewModel.removeJob(id) })
                 }
             }
 
@@ -269,7 +263,7 @@ fun QueueScreen(
                     DoneJobCard(
                         j,
                         onOpen = onOpenResult,
-                        onRemove = { id -> scope.launch { app.queueManager.remove(id) } }
+                        onRemove = { id -> viewModel.removeJob(id) }
                     )
                 }
             }
@@ -284,8 +278,8 @@ fun QueueScreen(
                 items(failed, key = { it.id }) { j ->
                     FailedJobCard(
                         j,
-                        onRetry = { id -> scope.launch { app.queueManager.retry(id) } },
-                        onRemove = { id -> scope.launch { app.queueManager.remove(id) } }
+                        onRetry = { id -> viewModel.retryJob(id) },
+                        onRemove = { id -> viewModel.removeJob(id) }
                     )
                 }
             }
@@ -312,7 +306,7 @@ fun QueueScreen(
                 TextButton(
                     onClick = {
                         showClearAllConfirm = false
-                        scope.launch { app.queueManager.clearAll() }
+                        viewModel.clearAll()
                     },
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.error
