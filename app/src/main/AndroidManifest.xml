@@ -50,18 +50,24 @@
             </intent-filter>
         </activity>
 
-        <!-- [FIX 2026-08-17] 队列处理前台服务（"锁屏也跑"设置项） -->
-        <!-- [P0-C 2026-12-05] PROPERTY_SPECIAL_USE_FGS_SUBTYPE 必须写在对应 <service> 标签**内部**
-             （Play 上架要求：property 绑定的就是所在 service；放在 <application> 下会被判为无效声明）。
-             同时删掉同名 property 重复声明（原先两条同名 property 互相覆盖）。 -->
+        <!-- [2026-12-06] 队列处理改由 WorkManager 驱动（QueueProcessorWorker）。
+             WorkManager 长任务会用它自己的前台服务跑，因此这里必须为该服务声明
+             specialUse 类型 + 用途说明（Play 对 FGS 的强制要求），否则 Android 14+
+             setForeground 会抛异常、长任务无法保活。
+             原 .service.ProcessingForegroundService 已随之删除（不再由应用自己 startForegroundService）。 -->
         <service
-            android:name=".service.ProcessingForegroundService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="specialUse"
+            tools:node="merge">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Batch AI image upscaling runs in the background and shows progress while the user-selected queue is processed" />
+                android:value="Batch AI image upscaling continues in the background while the user-selected queue is processed, showing a progress notification with a stop action" />
         </service>
+
+        <!-- 通知栏「停止」按钮的接收器（取消任务 + 关闭处理开关） -->
+        <receiver
+            android:name=".queue.StopProcessingReceiver"
+            android:exported="false" />
 
         <!-- [P0-B 2026-12-05] 已移除 .service.KeepAliveService（选图保活前台服务）：
              Play 政策不允许纯粹的"保活"型前台服务，且选图流程已不需要它。 -->

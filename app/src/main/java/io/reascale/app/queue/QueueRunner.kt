@@ -10,7 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,21 +19,23 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * 队列执行器（M1 内存版调度，M7 升级到 WorkManager）
+ * 队列执行器。
  *
- * - 持续轮询 QueueManager 的 PENDING Job
- * - 按 concurrency 设置限制同时跑的 worker 数
- * - 每个 worker 调 ImageProcessor.process
- * - 状态/进度实时写回 QueueManager.jobs StateFlow
+ * [2026-12-06] 驱动方式从「进程内常驻调度循环」迁移到 **WorkManager + CoroutineWorker**：
  *
- * 关键不变量：并发数 ≤ maxConcurrent；worker 失败/异常不导致其他 worker 退出
+ * 旧实现的问题（评审 E3 的 P0）：
+ * - 调度循环活在进程内，进程被系统杀掉即消失；「被杀后自动恢复」靠一个 15 分钟的
+ *   PeriodicWorker，而那个 Worker 的 doWork() 立刻 return success（等于什么都没做）；
+ * - 前台服务由 QueueRunner 自己 `startForegroundService` 启动，Android 12+ 的后台启动限制
+ *   会抛异常并被吞掉 → 锁屏长任务实际不保活；
+ * - 「冷启动 1.5s 内不启前台服务」的冷却闸门会让恢复时的启动静默失败。
  *
- * [FIX 2026-08-17] 取消/暂停语义（配合 QueueManager 状态守卫）：
- * - cancel(jobId)：取消 worker 协程 + 状态置 CANCELLED；worker 收尾时
- *   markCompleted/markFailed 因状态守卫（仅 RUNNING 生效）不会覆盖取消状态
- * - pause()：只停止调度新任务，不取消正在执行的 worker（原生 ncnn 推理无法中断，
- *   强制取消会导致任务卡在 RUNNING 或重复处理产生重复输出）
- * - 被取消的 worker 在挂起点抛 CancellationException 并向上传播，不标记 FAILED
+ * 现在：WorkManager 负责生命周期与前台通知（`setForeground`），本类只保留**调度算法**：
+ * 并发上限、内存预算、软启动、失败重试、取消语义（这些都经历过实际调试，全部保留）。
+ *
+ * 分工：
+ * - [start]：入队唯一的 OneTimeWork（不是启动循环）
+ * - [runUntilIdle]：由 [QueueProcessorWorker] 在 Worker 协程内驱动，返回即"本批处理结束"
  */
 class QueueRunner(
     private val context: Context,
@@ -42,59 +44,59 @@ class QueueRunner(
     private val processor: ImageProcessor
 ) {
 
+    /** 仅用于「取消单个任务」这类不依赖调度循环的轻量协程（写状态、取消 worker）。 */
     private val runnerScope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.IO +
-            // [CRASH-FIX 2026-08-29] 进度协程等子协程异常不自杀进程（记录继续）
             kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
                 android.util.Log.e("QueueRunner", "未捕获协程异常", e)
                 LogBus.e("QueueRunner", "未捕获协程异常: ${e.message}")
             }
     )
-    private var schedulerJob: Job? = null
+
     /** jobId → worker Job（取消单个任务时联动取消 worker） */
-    private val activeWorkers = mutableMapOf<String, Job>()
-    // [FIX 2026-08-17] 前台服务状态（"锁屏也跑"）：有活跃任务时启动，空闲时停止
-    private var fgServiceStarted = false
+    private val activeWorkers = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
     // [OOM-FIX 2026-08-26] 内存感知调度：活跃 worker 峰值内存总和（MB）
     private val activePeakMB = java.util.concurrent.atomic.AtomicLong(0L)
+
     // heap 预算 = 70% × 可用 heap（largeHeap 后典型 512MB → 预算 ~358MB）
     private val heapBudgetMB = (Runtime.getRuntime().maxMemory() * 0.7 / 1024L / 1024L).toLong()
-    // [CRASH-FIX 2026-08-29] 前台服务启动冷却
-    private var schedulerStartedAt = 0L
+
+    /** 本批 WorkManager 任务的启动时刻（软启动窗口用） */
+    @Volatile
+    private var batchStartedAt = 0L
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-    /** 启动调度循环（幂等） */
-    fun start() {
-        if (schedulerJob?.isActive == true) return
-        // [CRASH-FIX 2026-08-29] 启动冷却：Application 初始化窗口内不启动前台服务，
-        // 避免 startForegroundService 5s 超时被杀（ForegroundServiceDidNotStartInTimeException）
-        schedulerStartedAt = System.currentTimeMillis()
-        schedulerJob = runnerScope.launch {
-            _isRunning.value = true
-            try {
-                runSchedulerLoop()
-            } finally {
-                _isRunning.value = false
-            }
-        }
-    }
-
-    /** [CRASH-FIX 2026-08-29] 前台恢复通知：重置软启动窗口（选图返回瞬间生效） */
-    fun notifyForeground() {
-        schedulerStartedAt = System.currentTimeMillis()
-    }
-
     /**
-     * 暂停：停止调度新任务。
-     * 正在执行的 worker 让其自然完成（原生推理无法中断），完成后正常标记 COMPLETED；
-     * 尚未开始的 PENDING 任务保留，恢复（start）后继续处理。
+     * 开始/继续处理：入队一个唯一的 OneTimeWork（`KEEP` 语义 → 已在跑时不重复入队，
+     * 避免两个调度器同时处理同一批任务产生重复输出）。
      */
+    fun start() {
+        QueueProcessorWorker.enqueue(context)
+    }
+
+    /** [CRASH-FIX 2026-08-29] 前台恢复：重置软启动窗口（从后台回到前台后的过渡期） */
+    fun notifyForeground() {
+        batchStartedAt = System.currentTimeMillis()
+    }
+
+    /** 由 Worker 调用：标记"是否正在处理"，供 UI 展示。 */
+    internal fun markWorkerRunning(running: Boolean) {
+        _isRunning.value = running
+    }
+
+    /** 暂停：取消 WorkManager 任务 + 保留 PENDING 任务（正在跑的原生推理会自然结束）。 */
     suspend fun pause() {
-        schedulerJob?.cancelAndJoin()
-        schedulerJob = null
+        QueueProcessorWorker.cancel(context)
+        // 等运行中的 worker 收尾（它们挂在 Worker 协程下，取消后很快结束）
+        var waited = 0
+        while (activeWorkers.isNotEmpty() && waited < 5_000) {
+            delay(100)
+            waited += 100
+        }
     }
 
     /**
@@ -114,45 +116,22 @@ class QueueRunner(
     }
 
     /**
-     * [FIX 2026-08-17] 前台服务联动（"锁屏也跑"）：
-     * 设置开启且队列有活跃任务 → startForegroundService；
-     * 队列空闲或设置关闭 → stopService。状态守卫避免频繁调用。
+     * 驱动队列直到没有待处理任务、或 [shouldStop] 返回 true（Worker 被系统停止）。
+     *
+     * 由 [QueueProcessorWorker.doWork] 在 Worker 协程内调用：
+     * - 子 worker 以 [coroutineScope] 的子协程启动 → Worker 被取消时一起取消
+     * - 返回时所有已启动的任务都已收尾（原生推理不可中断，最多多跑完当前一张）
      */
-    private fun syncForegroundService(enabled: Boolean) {
-        val hasActive = activeWorkers.isNotEmpty()
-        // [CRASH-FIX 2026-08-29] 启动冷却：进程刚冷启 1.5s 内不启动前台服务
-        // （Application 初始化 + 队列恢复窗口，服务 5s 超时会被系统杀进程）
-        val cold = System.currentTimeMillis() - schedulerStartedAt < FG_START_COOLDOWN_MS
-        if (enabled && hasActive && !fgServiceStarted && !cold) {
-            try {
-                context.startForegroundService(
-                    android.content.Intent(context, io.reascale.app.service.ProcessingForegroundService::class.java)
-                )
-                fgServiceStarted = true
-            } catch (t: Throwable) {
-                // Android 12+ 后台启动限制 / 通知权限缺失等：忽略，不影响处理
-                android.util.Log.w("QueueRunner", "startForegroundService failed", t)
-            }
-        } else if ((!enabled || !hasActive) && fgServiceStarted) {
-            runCatching {
-                context.stopService(
-                    android.content.Intent(context, io.reascale.app.service.ProcessingForegroundService::class.java)
-                )
-            }
-            fgServiceStarted = false
-        }
-    }
-
-    private suspend fun runSchedulerLoop() {
+    suspend fun runUntilIdle(shouldStop: () -> Boolean) = coroutineScope {
         val app = ReaScaleApp.get()
+        batchStartedAt = System.currentTimeMillis()
 
-        // 闪退防护：等 EngineRepository 初始化完成（之前是 500ms 轮询可能在 initialize 之前 →
-        // findById 返回 null → 所有 Job 都 markFailed；本身不崩，但会让 UI 看上去"没反应"
-        while (!app.isReady) {
+        // 等 EngineRepository 初始化完成（否则 findById 全 null → 任务被误标失败）
+        while (!app.isReady && !shouldStop()) {
             delay(200)
         }
 
-        while (true) {
+        while (!shouldStop() && queue.hasOutstanding()) {
             try {
                 // 读一次当前 concurrency 设置（避免持续 collect 阻塞循环）
                 val settings = app.settingsRepository.settingsFlow.first()
@@ -163,73 +142,68 @@ class QueueRunner(
                     ConcurrencyProfile.ULTRA -> 4
                 }
 
-                // 清理已完成的 worker 引用
+                // 清理已结束的 worker 引用
                 activeWorkers.entries.removeAll { !it.value.isActive }
 
-                // [FIX 2026-08-17] 前台服务联动：有活跃任务 → 启动；空闲 → 停止
-                syncForegroundService(settings.enableForegroundService)
-
-                // [CRASH-FIX 2026-08-29] 软启动：进程变可见后的 15s 内只允许 1 个 worker，
-                // 且启动间隔 1.5s——摊平返回瞬间（选图结束/开机恢复）的 CPU/内存尖峰。
-                // （MIUI SmartPower 会杀"可见但高负载"进程，实测 fg TOP 也被 SIGKILL）
-                val rampUp = System.currentTimeMillis() - schedulerStartedAt < SOFT_START_WINDOW_MS
+                // 软启动：批处理启动后的 8s 内只允许 1 个 worker，摊平 CPU/内存尖峰
+                val rampUp = System.currentTimeMillis() - batchStartedAt < SOFT_START_WINDOW_MS
                 val effectiveConcurrent = if (rampUp) 1 else maxConcurrent
 
-                // [OOM-FIX 2026-08-26] 内存感知调度：并发峰值总和 ≤ heap 预算
-                // 每张图（输入解码 + 引擎输出 + tile 缓冲）峰值可达数百 MB，2-3 并发 × 大图
-                // 会突破 heap 上限 → OOM 闪退。调度器按 estimatePeakMB 累计预算，
-                // 内存不够就等待（图片处理是串行降级，任务不丢）。
+                // 内存感知调度：并发峰值总和 ≤ heap 预算
                 val available = effectiveConcurrent - activeWorkers.size
                 if (available <= 0) {
                     delay(300)
                     continue
                 }
+
                 val job = queue.peekPending()
                 if (job == null) {
                     delay(500)
                     continue
                 }
-                // [BUG-FIX 2026-08-29] 惰性 job 尺寸为 0：先 probe 补全再估算内存。
-                // 否则 estimatePeakMB 用保守值（12MP×4x 输出 = 768MB）> heap 预算
-                // → 调度永远不启动 → 任务"一直等待处理"死锁
+
+                // 惰性 job 尺寸为 0：先 probe 补全再估算内存（否则估算偏保守会死锁）
                 var sizedJob = job
                 if (job.sourceWidth <= 0 || job.sourceHeight <= 0) {
                     val meta = io.reascale.app.core.imageio.ImageProbe.probe(
                         context, android.net.Uri.parse(job.sourceUri)
                     )
-                    if (meta != null) {
-                        sizedJob = job.copy(
-                            sourceWidth = meta.width,
-                            sourceHeight = meta.height,
-                            sourceSizeBytes = meta.fileSizeBytes
-                        )
-                        // [STATE-FIX] 只补尺寸，不覆盖状态（防 RUNNING 被覆盖回 PENDING 双跑）
-                        queue.updateMeta(job.id, meta.width, meta.height, meta.fileSizeBytes)
-                    } else {
-                        // 无法读取（文件被删/权限丢失）：标记失败，避免死循环
+                    if (meta == null) {
                         queue.markFailed(job.id, "无法读取图片")
                         continue
                     }
+                    sizedJob = job.copy(
+                        sourceWidth = meta.width,
+                        sourceHeight = meta.height,
+                        sourceSizeBytes = meta.fileSizeBytes
+                    )
+                    // 只补尺寸，不覆盖状态（防 RUNNING 被覆盖回 PENDING 双跑）
+                    queue.updateMeta(job.id, meta.width, meta.height, meta.fileSizeBytes)
                 }
+
                 val peakMB = io.reascale.app.core.MemoryBudget.estimatePeakMB(sizedJob, context)
                 if (activePeakMB.get() + peakMB > heapBudgetMB) {
                     delay(600)  // 内存不足：等待高占用 worker 释放
                     continue
                 }
+
                 activePeakMB.addAndGet(peakMB)
-                val w = runnerScope.launch {
+                val jobId = job.id
+                val w = launch {
                     try {
-                        runOneJobSafe(job.id)
+                        runOneJobSafe(jobId)
                     } finally {
                         activePeakMB.addAndGet(-peakMB)
-                        activeWorkers.remove(job.id)
+                        activeWorkers.remove(jobId)
                     }
                 }
-                activeWorkers[job.id] = w
+                activeWorkers[jobId] = w
+
                 // 软启动窗口内启动间隔 1.5s（摊平尖峰），正常后 100ms
                 delay(if (rampUp) 1500 else 100)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                if (t is CancellationException) throw t
                 android.util.Log.e("QueueRunner", "scheduler loop error", t)
                 delay(1000)
             }
@@ -280,7 +254,7 @@ class QueueRunner(
         val app = ReaScaleApp.get()
         var job = app.queueManager.jobs.value.firstOrNull { it.id == jobId } ?: return
 
-        // [CRASH-FIX 2026-08-29] 惰性元数据补全：入队时未 probe，处理前补宽高（调度内存估算用）
+        // 惰性元数据补全：入队时未 probe，处理前补宽高（调度内存估算用）
         if (job.sourceWidth <= 0 || job.sourceHeight <= 0) {
             val meta = io.reascale.app.core.imageio.ImageProbe.probe(
                 app, android.net.Uri.parse(job.sourceUri)
@@ -291,12 +265,11 @@ class QueueRunner(
                     sourceHeight = meta.height,
                     sourceSizeBytes = meta.fileSizeBytes
                 )
-                // [STATE-FIX] 只补尺寸不覆盖状态（防同任务被二次调度）
                 queue.updateMeta(job.id, meta.width, meta.height, meta.fileSizeBytes)
             }
         }
 
-        // 防御：如果 EngineRepository 还没初始化完（race），等 100ms 再查一次，最多 10 次
+        // 防御：EngineRepository 尚未初始化完（race）时短暂重试
         var profile = app.engineRepository.findById(job.engineId)
         var retries = 0
         while (profile == null && retries < 10) {
@@ -309,7 +282,7 @@ class QueueRunner(
             return
         }
 
-        // [FIX] markRunning 有状态守卫：若任务在等待期间已被取消/移除则不再启动
+        // markRunning 有状态守卫：若任务在等待期间已被取消/移除则不再启动
         if (!queue.markRunning(jobId)) return
         try {
             val result = processor.process(
@@ -332,8 +305,7 @@ class QueueRunner(
     }
 
     companion object {
-        private const val FG_START_COOLDOWN_MS = 1500L
-        /** 软启动窗口 8s：仅进程冷启/选图返回后的过渡期串行，之后恢复全并发 */
+        /** 软启动窗口 8s：批处理开始后的过渡期串行，之后恢复全并发 */
         private const val SOFT_START_WINDOW_MS = 8_000L
 
         /** [RELIABILITY-FIX] 失败自动重试次数上限 */
