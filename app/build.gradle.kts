@@ -5,7 +5,8 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    // [2026-12-05 AGP9] 移除 org.jetbrains.kotlin.android：AGP 9 内置 Kotlin 支持，
+    // 该插件与新 DSL 不兼容（官方要求删除）
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
@@ -22,8 +23,11 @@ fun signingSecret(envKey: String, propKey: String): String =
 
 android {
     namespace = "io.reascale.app"
-    // [FIX 2026-08-17] 36：avif-coder 要求 minCompileSdk 36（AGP 8.5.2 用 suppress 压制警告）
-    compileSdk = 36
+    // [2026-12-05 AGP9] compileSdk 36 -> 37：BOM 2026.11.01（compose 1.13 / material3 1.5.0）
+    // 的 AAR 元数据要求 compileSdk >= 37（AGP 9.1 支持 API 37，最高 37.x）。
+    // 本机已安装 platforms;android-37.0。
+    // targetSdk 仍保持 36（Play 当前要求 >= 36；targetSdk 决定运行时行为，按需单独升）。
+    compileSdk = 37
     ndkVersion = "27.0.12077973"
 
     // [FIX 2026-08-26] 发布签名：密钥库在仓库根 keystore/ 目录（已 gitignore，不入库）
@@ -124,12 +128,12 @@ android {
 
 dependencies {
     // Compose BOM（统一管理版本）
-    // [2026-12-05 结论] 暂不升级 BOM：material3 1.5.0（M3 Expressive）的 AAR 元数据要求
-    // **AGP 9.1.0+**，本项目为 AGP 8.5.2 → 升级会引发整个工具链（AGP/Gradle/R8/DSL）大改，
-    // 属于独立的基础设施工程，不与视觉重构混做。M3 Expressive 的"弹簧动效"本质是
-    // Compose animation-core 的 spring spec 预设，现有依赖即可实现同等手感（见 theme/Motion.kt）。
-    // 待办：AGP 9.1 + BOM 2026.11.01 单独一轮升级并做全量回归。
-    val composeBom = platform("androidx.compose:compose-bom:2024.09.02")
+    // [UPGRADE 2026-12-05] BOM 2024.09.02 -> 2026.11.01：material3 1.3.0 -> 1.5.0
+    // 目的：拿到完整的 Material 3 Expressive（MaterialExpressiveTheme / MotionScheme 弹簧动效 /
+    // ButtonGroup / WavyProgressIndicator / expressive list item）。
+    // 前置条件（已同时满足）：AGP >= 9.1.0（见根 build.gradle.kts）+ Gradle >= 9.3.1（见 wrapper）。
+    // 升级前备份：git tag backup-before-agp9-20261205-1636
+    val composeBom = platform("androidx.compose:compose-bom:2026.11.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)
 
