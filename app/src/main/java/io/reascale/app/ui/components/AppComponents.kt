@@ -22,6 +22,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -396,39 +397,83 @@ fun SettingsRow(
 /**
  * 统一进度条：数值变化用缓动追赶（不硬跳），高度固定 [Sizes.ProgressRegular]。
  *
+ * [M3E 2026-12-05] material3 1.5.0 起改用波浪形进度条（WavyProgressIndicator）：
+ * 波纹是"应用仍在工作"的连续视觉信号，比静止的实心条更明确，也更有品牌感。
+ * 注意：只在"用户正在等待的真实进度"上用波浪；列表行内的高频进度仍应保持克制，
+ * 因此组件默认用波浪，调用方可用 [wavy] = false 退回实心条。
+ *
  * @param progress null = 不定态（真的不知道进度时用它，不要造假进度）
+ * @param wavy 是否使用波浪样式（默认 true）
  */
 @Composable
 fun AppProgressBar(
     progress: Float?,
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.primary,
+    wavy: Boolean = true,
 ) {
     val track = MaterialTheme.colorScheme.surfaceVariant
+    val base = modifier
+        .fillMaxWidth()
+        .height(Sizes.ProgressRegular)
+        .clip(CircleShape)
+
     if (progress == null) {
-        LinearProgressIndicator(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(Sizes.ProgressRegular)
-                .clip(CircleShape),
-            color = color,
-            trackColor = track,
-        )
+        if (wavy) {
+            LinearWavyProgressIndicator(
+                modifier = base,
+                color = color,
+                trackColor = track,
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = base,
+                color = color,
+                trackColor = track,
+            )
+        }
     } else {
         val animated by animateFloatAsState(
             targetValue = progress.coerceIn(0f, 1f),
             animationSpec = ReaScaleMotion.progress(),
         )
-        LinearProgressIndicator(
-            progress = { animated },
-            modifier = modifier
-                .fillMaxWidth()
-                .height(Sizes.ProgressRegular)
-                .clip(CircleShape),
-            color = color,
-            trackColor = track,
-        )
+        if (wavy) {
+            LinearWavyProgressIndicator(
+                progress = { animated },
+                modifier = base,
+                color = color,
+                trackColor = track,
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { animated },
+                modifier = base,
+                color = color,
+                trackColor = track,
+            )
+        }
     }
+}
+
+/**
+ * 短时等待的加载指示器（M3E 的形态变换 LoadingIndicator）。
+ *
+ * 适用：首次进入某页、切换数据源等"1 秒左右、说不出百分比"的等待。
+ * 不适用：长任务（应给真实进度条 + 阶段文案）。
+ *
+ * 说明：`LoadingIndicator` 在 material3 1.5.0 仍标注 @ExperimentalMaterial3ExpressiveApi，
+ * 因此把 opt-in 收敛在这一个组件里，业务代码不再各自标注。
+ */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun ExpressiveLoading(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+) {
+    androidx.compose.material3.LoadingIndicator(
+        modifier = modifier,
+        color = color,
+    )
 }
 
 // ============================================================

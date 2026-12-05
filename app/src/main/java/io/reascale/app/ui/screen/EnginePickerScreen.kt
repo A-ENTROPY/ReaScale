@@ -72,8 +72,8 @@ import io.reascale.app.data.EngineProfile
 import io.reascale.app.data.EngineSource
 import io.reascale.app.data.ModelParameters
 import io.reascale.app.ui.components.AppDivider
-import io.reascale.app.ui.components.AppProgressBar
 import io.reascale.app.ui.components.EmptyState
+import io.reascale.app.ui.components.ExpressiveLoading
 import io.reascale.app.ui.components.ReaScaleCard
 import io.reascale.app.ui.components.SectionHeader
 import io.reascale.app.ui.components.SettingsRow
@@ -245,11 +245,9 @@ fun EnginePickerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                // progress = null：真的不知道进度，不造假进度条
-                AppProgressBar(
-                    progress = null,
-                    modifier = Modifier.padding(horizontal = Spacing.xl)
-                )
+                // [M3E 2026-12-05] 短时未知等待 -> M3E 形态变换 LoadingIndicator
+                // （原来的不定态进度条更适合"长任务但未知进度"，这里是首帧加载，用 LoadingIndicator 更合适）
+                ExpressiveLoading()
                 Spacer(Modifier.height(Spacing.md))
                 Text(
                     text = "正在加载引擎…",

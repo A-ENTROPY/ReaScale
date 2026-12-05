@@ -2,7 +2,9 @@ package io.reascale.app.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -50,8 +52,15 @@ fun ReaScaleTheme(
         // 浅色
         else                -> lightColors()
     }
-    MaterialTheme(
+    // [M3E 2026-12-05] MaterialTheme -> MaterialExpressiveTheme：
+    // material3 1.5.0 的 Expressive 主题在保留 colorScheme/typography/shapes 的同时，
+    // 额外注入一套 MotionScheme（弹簧动效令牌）。组件（Button/Sheet/Progress/列表项等）
+    // 会自动读取这套 motion scheme，从而获得 M3E 的"弹簧感"，无需逐处手写 animationSpec。
+    // 取值：expressive() = 更有活力、带轻微回弹；standard() = 克制。工具类 App 用 expressive，
+    // 但列表行内的高频动效仍应保持克制（见 ReaScaleMotion 的使用约定）。
+    MaterialExpressiveTheme(
         colorScheme = colorScheme,
+        motionScheme = MotionScheme.expressive(),
         typography  = ReaScaleTypography,
         shapes      = ReaScaleShapes,
         content     = content
