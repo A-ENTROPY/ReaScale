@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 启动主题（深色）。[2026-12-05] 新增：此前只有 values/themes.xml 且硬编码浅色，
+         深色模式下冷启动会先闪一下白底，再被 Compose 主题切成深色 —— 明显的"不成熟"观感。
+         现在深色走独立父主题 + 深色 windowBackground，冷启动与 Compose 首帧同色。 -->
+    <style name="Theme.ReaScale.Splash" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/reascale_background_dark</item>
+    </style>
+</resources>

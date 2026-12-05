@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 启动主题（先用 Material 3 基础主题；M1 替换为品牌色） -->
+    <!-- 启动主题（浅色）。
+         [2026-12-05] 修复：
+         1. windowBackground 改用颜色资源，不再写死 #FDFBFF
+         2. 移除 android:statusBarColor —— API 35+ 已废弃，且 MainActivity 调用了
+            enableEdgeToEdge()，状态栏由系统边到边绘制接管，硬编码会与之冲突
+         3. 深色模式由 values-night/themes.xml 覆盖（原先缺失 → 深色下冷启动白闪） -->
     <style name="Theme.ReaScale.Splash" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">#3B6FE0</item>
-        <item name="android:windowBackground">#FDFBFF</item>
+        <item name="android:windowBackground">@color/reascale_background</item>
     </style>
 </resources>

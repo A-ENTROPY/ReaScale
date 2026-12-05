@@ -4,4 +4,9 @@
     <color name="reascale_on_primary">#FFFFFFFF</color>
     <color name="reascale_background">#FFFDFBFF</color>
     <color name="reascale_tertiary">#FFC77B30</color>
+
+    <!-- [2026-12-05] 深色/AMOLED 启动窗口背景，与 Compose 侧 DarkBackground(#121316)
+         / AmoledBackground(#000000) 对齐，避免深色模式冷启动白闪。
+         注意：这里是「启动瞬间」的窗口背景，取标准深灰；Compose 起来后由主题接管。 -->
+    <color name="reascale_background_dark">#FF121316</color>
 </resources>
