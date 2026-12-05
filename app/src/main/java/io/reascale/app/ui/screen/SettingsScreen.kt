@@ -2,6 +2,10 @@ package io.reascale.app.ui.screen
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,16 +13,17 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Brightness4
@@ -32,11 +37,9 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -69,6 +72,13 @@ import io.reascale.app.data.AppSettings
 import io.reascale.app.data.OutputFormat
 import io.reascale.app.data.ThemeMode
 import io.reascale.app.debug.LogBus
+import io.reascale.app.ui.components.AppDivider
+import io.reascale.app.ui.components.ReaScaleCard
+import io.reascale.app.ui.components.SectionHeader
+import io.reascale.app.ui.components.SettingsRow
+import io.reascale.app.ui.components.TextAction
+import io.reascale.app.ui.theme.ReaScaleMotion
+import io.reascale.app.ui.theme.Sizes
 import io.reascale.app.ui.theme.Spacing
 import kotlinx.coroutines.launch
 
@@ -81,6 +91,14 @@ import kotlinx.coroutines.launch
  * 3. AMOLED 开关 / 动态取色 开关 写入 DataStore 立即生效
  * 4. 设置项分 4 组卡片：外观 / 处理 / 性能 / 关于
  * 5. 顶部品牌横幅
+ *
+ * [DS 2026-12-05] 设计系统迁移（只改本文件）：
+ * - 高级项（同时处理数量 / 调试日志）收进默认收起的「高级设置」，功能不减；
+ * - 字符图标 "✓" → RadioButton、"›" → 设计系统箭头、"📋" → Material 图标；
+ * - 私有封装 SettingsGroup / SettingsSwitchItem / SettingsValueItem /
+ *   SettingsClickableItem / SettingsLinkItem / SettingsDivider 签名不变，
+ *   内部改为 SectionHeader / ReaScaleCard / SettingsRow / AppDivider；
+ * - 裸圆角、裸间距、裸尺寸收敛到 MaterialTheme.shapes 与 Spacing / Sizes 令牌。
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -98,6 +116,8 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
     var showQualityPicker by remember { mutableStateOf(false) }
     var showLicenseDialog by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
+    // [DS 2026-12-05] 高级设置展开状态：技术类选项默认收起，功能一个不删
+    var showAdvanced by remember { mutableStateOf(false) }
 
     // [FIX 2026-08-17] SAF 输出目录选择器（OpenDocumentTree）
     val dirPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -246,21 +266,76 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                 )
             }
 
-            // === 性能 ===
-            SettingsGroup(
-                title = stringResource(R.string.settings_perf),
-                icon = Icons.Outlined.Memory,
-                description = "同时处理的图片数量（影响发热与速度）"
-            ) {
-                // [FIX 2026-08-17] 移除无效的"后端偏好"死项（实际统一走 ncnn CPU 推理）
-                ConcurrencySelector(
-                    current = settings.concurrency,
-                    onChange = { profile ->
-                        scope.launch {
-                            app.settingsRepository.update { it.copy(concurrency = profile) }
-                        }
-                    }
+            // === 高级设置（默认收起）===
+            // [DS 2026-12-05] 术语去技术化 + 高级项折叠：
+            // 「内存模式/并发策略」「调试日志」这类技术项不再默认占据视觉重心，
+            // 收进可展开区域；**功能一个没删**，展开后与原来完全一致。
+            SectionHeader(
+                title = "高级设置",
+                subtitle = "同时处理数量、调试日志",
+                action = {
+                    TextAction(
+                        text = if (showAdvanced) "收起" else "展开",
+                        onClick = { showAdvanced = !showAdvanced }
+                    )
+                }
+            )
+            AnimatedVisibility(
+                visible = showAdvanced,
+                enter = expandVertically(
+                    animationSpec = tween(
+                        durationMillis = ReaScaleMotion.EXPAND_MS,
+                        easing = ReaScaleMotion.EaseStandard
+                    )
+                ),
+                exit = shrinkVertically(
+                    animationSpec = tween(
+                        durationMillis = ReaScaleMotion.EXPAND_MS,
+                        easing = ReaScaleMotion.EaseStandard
+                    )
                 )
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    // 人话说明：告诉用户"不用管"比罗列参数更有用
+                    Text(
+                        text = "以下为进阶选项，默认值已适配大多数设备，通常无需修改。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = Spacing.xs)
+                    )
+
+                    // === 性能 ===
+                    SettingsGroup(
+                        title = "同时处理数量",
+                        icon = Icons.Outlined.Memory,
+                        description = "影响处理速度、耗电与发热"
+                    ) {
+                        // [FIX 2026-08-17] 移除无效的"后端偏好"死项（实际统一走 ncnn CPU 推理）
+                        ConcurrencySelector(
+                            current = settings.concurrency,
+                            onChange = { profile ->
+                                scope.launch {
+                                    app.settingsRepository.update { it.copy(concurrency = profile) }
+                                }
+                            }
+                        )
+                    }
+
+                    // === 调试（2026-08-02 P0 排查专用）===
+                    SettingsGroup(
+                        title = "调试",
+                        icon = Icons.Outlined.Code,
+                        description = "诊断日志 —— 复制后发给开发者排查问题"
+                    ) {
+                        SettingsClickableItem(
+                            icon = Icons.Outlined.Code,
+                            // [DS 2026-12-05] 去掉 "📋" 字符图标，改用 Material 图标
+                            title = "调试日志",
+                            subtitle = "已收集 ${LogBus.entries.value.size} 条 · 路径: ${LogBus.sinkFilePath() ?: "（仅内存）"}",
+                            onClick = { onOpenDebugLog() }
+                        )
+                    }
+                }
             }
 
             // === 关于 ===
@@ -316,20 +391,6 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                 )
             }
 
-            // === 调试（2026-08-02 P0 排查专用）===
-            SettingsGroup(
-                title = "调试",
-                icon = Icons.Outlined.Code,
-                description = "诊断日志 —— 复制后发给开发者排查问题"
-            ) {
-                SettingsClickableItem(
-                    icon = Icons.Outlined.Code,
-                    title = "📋 调试日志",
-                    subtitle = "已收集 ${LogBus.entries.value.size} 条 · 路径: ${LogBus.sinkFilePath() ?: "（仅内存）"}",
-                    onClick = { onOpenDebugLog() }
-                )
-            }
-
             Spacer(Modifier.height(Spacing.lg))
         }
     }
@@ -345,9 +406,12 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
             text = {
                 Column {
                     profiles.forEach { p ->
+                        val selected = p.id == settings.defaultEngineId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                // [DS 2026-12-05] 可点击行触控目标 ≥48dp
+                                .heightIn(min = Sizes.MinTouch)
                                 .clickable {
                                     scope.launch {
                                         app.settingsRepository.update {
@@ -356,21 +420,20 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                                     }
                                     showEnginePicker = false
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = Spacing.sm),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // [DS 2026-12-05] "✓" 字符 → RadioButton（单选语义准确，TalkBack 可识别）
+                            RadioButton(
+                                selected = selected,
+                                onClick = null
+                            )
+                            Spacer(Modifier.size(Spacing.sm))
                             Text(
                                 text = p.displayName,
                                 style = MaterialTheme.typography.bodyLarge,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (p.id == settings.defaultEngineId) {
-                                Text(
-                                    text = "✓",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
                         }
                     }
                 }
@@ -396,9 +459,12 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                         val ok = io.reascale.app.core.processing.MediaStoreWriter.isFormatSupported(f)
                         // [FIX 2026-08-17] AVIF 已内置软件编码，全设备可用；仅 HEIC/HEIF 需 Android 9+
                         val note = if (ok) "" else "（需 Android 9+）"
+                        val selected = settings.encodeOptions.format == f
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                // [DS 2026-12-05] 可点击行触控目标 ≥48dp
+                                .heightIn(min = Sizes.MinTouch)
                                 .then(
                                     if (ok) Modifier.clickable {
                                         scope.launch {
@@ -409,9 +475,16 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                                         showFormatPicker = false
                                     } else Modifier
                                 )
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = Spacing.sm),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // [DS 2026-12-05] "✓" 字符 → RadioButton；不支持的格式禁用选择（语义同原逻辑）
+                            RadioButton(
+                                selected = selected,
+                                onClick = null,
+                                enabled = ok
+                            )
+                            Spacer(Modifier.size(Spacing.sm))
                             Text(
                                 text = formatDisplayName(f) + note,
                                 style = MaterialTheme.typography.bodyLarge,
@@ -419,9 +492,6 @@ fun SettingsScreen(onOpenDebugLog: () -> Unit = {}) {
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (settings.encodeOptions.format == f) {
-                                Text("✓", color = MaterialTheme.colorScheme.primary)
-                            }
                         }
                     }
                 }
@@ -534,13 +604,14 @@ private fun ConcurrencySelector(
             IconItem(Icons.Outlined.Memory)
             Spacer(Modifier.size(Spacing.md))
             Column(modifier = Modifier.weight(1f)) {
+                // [DS 2026-12-05] 术语去技术化："内存模式" → "一次处理几张图"（含义不变，只是说人话）
                 Text(
-                    text = stringResource(R.string.settings_memory_mode),
+                    text = "一次处理几张图",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "同时处理的图片数量（并行数：1-4 张；越多越快，发热/内存占用越高）",
+                    text = "数量越多越快，但更耗电、也更容易发热",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -637,7 +708,8 @@ private fun ThemeModeSelector(
 @Composable
 private fun BrandBanner() {
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        // [DS 2026-12-05] 裸圆角 20dp → 主题形状令牌（与全局 shape 体系一致）
+        shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.primaryContainer,
         tonalElevation = 2.dp
@@ -662,7 +734,8 @@ private fun BrandBanner() {
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
-                    modifier = Modifier.size(56.dp)
+                    // [DS 2026-12-05] 裸尺寸 56dp → 尺寸令牌
+                    modifier = Modifier.size(Sizes.Thumb)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
@@ -694,6 +767,9 @@ private fun BrandBanner() {
 
 /**
  * 设置分组卡片
+ *
+ * [DS 2026-12-05] 签名保持不变，内部实现改为设计系统组合
+ * （SectionHeader 出标题/副标题 + ReaScaleCard 出容器），从而自动继承统一视觉。
  */
 @Composable
 private fun SettingsGroup(
@@ -703,41 +779,25 @@ private fun SettingsGroup(
     content: @Composable () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-        Row(
-            modifier = Modifier.padding(start = Spacing.xs, top = Spacing.sm),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(Sizes.IconRegular)
             )
             Spacer(Modifier.size(Spacing.sm))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary
+            SectionHeader(
+                title = title,
+                subtitle = description,
+                modifier = Modifier.weight(1f)
             )
         }
-        if (description != null) {
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 28.dp)
-            )
-        }
-        Card(
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer
-            ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-        ) {
-            Column { content() }
-        }
+        // 行内元素自带 16dp 内边距，卡片本身不再加内边距（保持原有排版）
+        ReaScaleCard(
+            contentPadding = PaddingValues(0.dp),
+            content = { content() }
+        )
     }
 }
 
@@ -750,37 +810,23 @@ private fun SettingsSwitchItem(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconItem(icon)
-        Spacer(Modifier.size(Spacing.md))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium
-            )
-            if (subtitle != null) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+    // [DS 2026-12-05] 改用 SettingsRow：行高/字号/图标容器与其它页面统一，且 ≥48dp 触控
+    SettingsRow(
+        title = title,
+        icon = icon,
+        subtitle = subtitle,
+        showArrow = false,
+        trailing = {
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primary
                 )
-            }
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                checkedTrackColor = MaterialTheme.colorScheme.primary
             )
-        )
-    }
+        }
+    )
 }
 
 /** 值型设置项 */
@@ -790,26 +836,19 @@ private fun SettingsValueItem(
     title: String,
     value: String
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconItem(icon)
-        Spacer(Modifier.size(Spacing.md))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
+    // [DS 2026-12-05] 改用 SettingsRow：右侧数值走 trailing，不再手搓 Row
+    SettingsRow(
+        title = title,
+        icon = icon,
+        showArrow = false,
+        trailing = {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    )
 }
 
 /** 可点击型设置项（带 ripple；[FIX] 支持可选长按） */
@@ -822,39 +861,26 @@ private fun SettingsClickableItem(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .let { m ->
-                if (onLongClick != null) {
-                    m.combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                } else {
-                    m.clickable(onClick = onClick)
-                }
-            }
-            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconItem(icon)
-        Spacer(Modifier.size(Spacing.md))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium
-            )
-            if (subtitle != null) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        Text(
-            text = "›",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+    // [DS 2026-12-05] 改用 SettingsRow（箭头由设计系统统一出，不再用 "›" 字符）；
+    // 长按场景把 combinedClickable 挂在 modifier 上，因此不改变原有长按语义。
+    if (onLongClick == null) {
+        SettingsRow(
+            title = title,
+            icon = icon,
+            subtitle = subtitle,
+            onClick = onClick
+        )
+    } else {
+        SettingsRow(
+            title = title,
+            modifier = Modifier.combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
+            icon = icon,
+            subtitle = subtitle,
+            onClick = null,
+            showArrow = true
         )
     }
 }
@@ -867,35 +893,13 @@ private fun SettingsLinkItem(
     subtitle: String?,
     onClick: () -> Unit = {}
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconItem(icon)
-        Spacer(Modifier.size(Spacing.md))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium
-            )
-            if (subtitle != null) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        Text(
-            text = "›",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
+    // [DS 2026-12-05] 改用 SettingsRow：默认 onClick 非空 → 自动出现统一箭头
+    SettingsRow(
+        title = title,
+        icon = icon,
+        subtitle = subtitle,
+        onClick = onClick
+    )
 }
 
 /** 输出格式显示名 */
@@ -926,30 +930,41 @@ private fun openUrl(context: android.content.Context, url: String) {
     }
 }
 
-/** 统一的圆形图标容器 */
+/**
+ * 统一的圆形图标容器
+ *
+ * [DS 2026-12-05] 配色/尺寸对齐 SettingsRow 的图标槽（surfaceContainerHigh 底 + primary 前景），
+ * 使主题选择器、并发选择器与其它设置行的图标观感一致。
+ */
 @Composable
 private fun IconItem(icon: ImageVector) {
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.size(36.dp)
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        // 36dp：与 SettingsRow 内部图标槽同宽（token 组合：32 + 4）
+        modifier = Modifier.size(Sizes.IconLarge + Spacing.xs)
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(
                 icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(20.dp)
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(Sizes.IconRegular)
             )
         }
     }
 }
 
-/** 分组卡片内的分隔线 */
+/**
+ * 分组卡片内的分隔线
+ *
+ * [DS 2026-12-05] 改用统一 AppDivider；左侧缩进与行内图标列对齐
+ * （16 容器内边距 + 36 图标槽 + 8 行间距 = Spacing.md + (IconLarge + xs) + sm）。
+ */
 @Composable
 private fun SettingsDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(start = 60.dp),
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+    val iconColumn = Sizes.IconLarge + Spacing.xs // 36dp 图标槽
+    AppDivider(
+        modifier = Modifier.padding(start = Spacing.md + iconColumn + Spacing.sm)
     )
 }

@@ -4,8 +4,10 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,22 +21,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -59,18 +60,31 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.reascale.app.R
 import io.reascale.app.ReaScaleApp
+import io.reascale.app.data.EngineDomain
 import io.reascale.app.data.EngineProfile
 import io.reascale.app.data.EngineSource
 import io.reascale.app.data.ModelParameters
+import io.reascale.app.ui.components.AppDivider
+import io.reascale.app.ui.components.AppProgressBar
+import io.reascale.app.ui.components.EmptyState
+import io.reascale.app.ui.components.ReaScaleCard
+import io.reascale.app.ui.components.SectionHeader
+import io.reascale.app.ui.components.SettingsRow
+import io.reascale.app.ui.components.StatusPill
+import io.reascale.app.ui.components.TextAction
+import io.reascale.app.ui.components.onSuccessContainerColor
+import io.reascale.app.ui.components.onWarningContainerColor
+import io.reascale.app.ui.components.successContainerColor
+import io.reascale.app.ui.components.warningContainerColor
+import io.reascale.app.ui.theme.ReaScaleMotion
+import io.reascale.app.ui.theme.Sizes
 import io.reascale.app.ui.theme.Spacing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -103,6 +117,15 @@ fun EnginePickerScreen(
     )
     // 2026-08-04 修复 3：监听 params 变化，让卡片显示"已配置"角标
     val paramsMap by app.paramsRepository.params.collectAsStateWithLifecycle()
+
+    // [DS 2026-12-05] 修复真实 bug：Repository 在协程里 initialize，首帧 profiles 必然是
+    // emptyList()，旧实现把这一帧直接画成空态"还没有引擎"（用户看到的是"我什么都没有"）。
+    // 现在用 loading 三态区分：加载中 / 真空 / 搜索无结果。只读 UI 状态，不碰数据层。
+    var loading by remember { mutableStateOf(true) }
+    LaunchedEffect(profiles) {
+        // 数据首次非空 → 收起加载态（之后即使再变空也是"真空"，不会退回 loading）
+        if (profiles.isNotEmpty()) loading = false
+    }
 
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -214,36 +237,56 @@ fun EnginePickerScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { inner ->
-        if (profiles.isEmpty()) {
+        // [DS 2026-12-05] 三态：加载中（首帧数据未到）/ 真空 / 搜索无结果。
+        // 旧实现在 profiles.isEmpty() 时就画"还没有引擎"，首帧必然误报 → 已修复。
+        if (loading) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(inner).padding(Spacing.lg),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                Text("⏳", style = MaterialTheme.typography.displayLarge)
+                // progress = null：真的不知道进度，不造假进度条
+                AppProgressBar(
+                    progress = null,
+                    modifier = Modifier.padding(horizontal = Spacing.xl)
+                )
                 Spacer(Modifier.height(Spacing.md))
                 Text(
-                    text = stringResource(R.string.engines_empty),
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "正在加载引擎…",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             return@Scaffold
         }
 
-        if (filtered.isEmpty()) {
-            // 搜索无结果
+        if (profiles.isEmpty()) {
+            // 真空：真的一个引擎都没有（内置引擎被清空等异常情况）
             Column(
-                modifier = Modifier.fillMaxSize().padding(inner).padding(Spacing.lg),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxSize().padding(inner),
                 verticalArrangement = Arrangement.Center
             ) {
-                Text("🔍", style = MaterialTheme.typography.displayLarge)
-                Spacer(Modifier.height(Spacing.md))
-                Text(
-                    text = "没有匹配的引擎",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                EmptyState(
+                    icon = Icons.Outlined.Memory,
+                    title = stringResource(R.string.engines_empty),
+                    description = "点右下角「导入」添加 .onnx，或成对的 .param + .bin（ncnn）模型"
+                )
+            }
+            return@Scaffold
+        }
+
+        if (filtered.isEmpty()) {
+            // 搜索无结果：给一条出路（清空搜索），不留死胡同
+            Column(
+                modifier = Modifier.fillMaxSize().padding(inner),
+                verticalArrangement = Arrangement.Center
+            ) {
+                EmptyState(
+                    icon = Icons.Outlined.Search,
+                    title = "没有匹配的引擎",
+                    description = "换个关键词试试，或清空搜索查看全部引擎",
+                    actionLabel = "清空搜索",
+                    onAction = { searchQuery = "" }
                 )
             }
             return@Scaffold
@@ -256,13 +299,15 @@ fun EnginePickerScreen(
         ) {
             if (builtin.isNotEmpty()) {
                 item {
-                    SectionHeader(stringResource(R.string.engines_builtin), builtin.size)
+                    SectionHeader(
+                        title = stringResource(R.string.engines_builtin),
+                        action = { GroupCount(builtin.size) }
+                    )
                 }
                 items(builtin) { e ->
                     EngineCard(
                         engine = e,
                         isDefault = settings.defaultEngineId == e.id,
-                        context = context,
                         // 2026-08-04 修复 3：是否已配置（任一参数 enabled 即视为已配置）
                         isConfigured = isConfigured(paramsMap[e.id]),
                         onClick = { selectedEngine = e }
@@ -271,19 +316,22 @@ fun EnginePickerScreen(
             }
             if (user.isNotEmpty()) {
                 item {
-                    SectionHeader(stringResource(R.string.engines_user), user.size)
+                    SectionHeader(
+                        title = stringResource(R.string.engines_user),
+                        action = { GroupCount(user.size) }
+                    )
                 }
                 items(user) { e ->
                     EngineCard(
                         engine = e,
                         isDefault = settings.defaultEngineId == e.id,
-                        context = context,
                         isConfigured = isConfigured(paramsMap[e.id]),
                         onClick = { selectedEngine = e }
                     )
                 }
             }
-            item { Spacer(Modifier.height(80.dp)) }  // FAB 留空
+            // FAB 留空（48 + 32 = 80dp，用令牌表达，不留裸 dp）
+            item { Spacer(Modifier.height(Spacing.xxl + Spacing.xl)) }
         }
     }
 
@@ -365,24 +413,78 @@ private fun copySafToCache(context: Context, uri: Uri): File? {
     }.getOrNull()
 }
 
-/** 分组 header */
+/**
+ * [DS 2026-12-05] 分组计数：填给设计系统 [SectionHeader] 的 action 槽。
+ * 原来的手搓 SectionHeader(name, count) 已删除（图标/字号/间距统一由组件负责）。
+ */
 @Composable
-private fun SectionHeader(title: String, count: Int) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = Spacing.sm, bottom = Spacing.xs),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f)
+private fun GroupCount(count: Int) {
+    Text(
+        text = "共 $count 个",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+/**
+ * [DS 2026-12-05] 作用域中文名（卡片 + 详情弹层共用，避免两处各写一份 when）。
+ */
+private fun domainLabel(domain: EngineDomain): String = when (domain) {
+    EngineDomain.PHOTO -> "真人"
+    EngineDomain.ANIME -> "动漫"
+    EngineDomain.FACE -> "人脸"
+    EngineDomain.GENERAL -> "通用"
+}
+
+/**
+ * [DS 2026-12-05] 推理后端名（纯展示）：ncnn 前缀 / .param → NCNN，.onnx → ONNX，其余 null。
+ * 原卡片上的"NCNN 原生推理" AssistChip 改为副标题里的后端名 + 详情里的独立行，信息不丢。
+ */
+private fun engineBackend(engine: EngineProfile): String? = when {
+    engine.modelUri.startsWith("ncnn:") -> "NCNN"
+    engine.modelUri.endsWith(".param", ignoreCase = true) -> "NCNN"
+    engine.modelUri.endsWith(".onnx", ignoreCase = true) -> "ONNX"
+    else -> null
+}
+
+/**
+ * [DS 2026-12-05] 引擎可信度（纯展示，不参与任何业务判断）：
+ * - 内置引擎 / Dry-Run 通过 → 已验证
+ * - 用户导入且格式可识别 → 未验证（还没跑过 Dry-Run）
+ * - 用户导入且格式无法识别 → 风险模型
+ *
+ * 注：data 层 dryRunPassed 目前恒为 false（M4 才真正回填），这里先按内置/格式兜底；
+ * 等 Dry-Run 有了真实结果，该字段自动接管，不需要再改本页。
+ */
+private enum class EngineTrust { VERIFIED, UNVERIFIED, RISKY }
+
+private fun engineTrust(engine: EngineProfile): EngineTrust = when {
+    engine.dryRunPassed || engine.source == EngineSource.BUILTIN -> EngineTrust.VERIFIED
+    engineBackend(engine) == null -> EngineTrust.RISKY
+    else -> EngineTrust.UNVERIFIED
+}
+
+/** [DS 2026-12-05] 状态标签：颜色 + 文案 + 图标三重表达（不靠颜色单独传达） */
+@Composable
+private fun EngineTrustPill(engine: EngineProfile) {
+    when (engineTrust(engine)) {
+        EngineTrust.VERIFIED -> StatusPill(
+            text = stringResource(R.string.engines_verified),
+            containerColor = successContainerColor(),
+            contentColor = onSuccessContainerColor(),
+            icon = Icons.Outlined.CheckCircle
         )
-        Text(
-            "($count)",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+        EngineTrust.UNVERIFIED -> StatusPill(
+            text = stringResource(R.string.engines_unverified),
+            containerColor = warningContainerColor(),
+            contentColor = onWarningContainerColor(),
+            icon = Icons.Outlined.HelpOutline
+        )
+        EngineTrust.RISKY -> StatusPill(
+            text = stringResource(R.string.engines_risky),
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            icon = Icons.Outlined.WarningAmber
         )
     }
 }
@@ -414,141 +516,108 @@ private fun isConfigured(params: ModelParameters?): Boolean {
         params.maxInputEdgeOverride.enabled
 }
 
-/** 引擎卡片 */
+/**
+ * 引擎卡片。
+ * [DS 2026-12-05] 统一到 [ReaScaleCard] + [StatusPill]：不再手搓 Card/CardDefaults、
+ * 不再用 RoundedCornerShape(8.dp) 小角标、不再用 AssistChip 假装标签。
+ * 信息不减：后端名（NCNN/ONNX）进副标题，"已配置"/"默认"改为状态标签，
+ * "内置"由分组标题 + 详情弹层"模型源"表达（原卡片上的"内置"chip 与分组标题重复）。
+ */
 @Composable
 private fun EngineCard(
     engine: EngineProfile,
     isDefault: Boolean,
-    context: android.content.Context,
     isConfigured: Boolean = false,
     onClick: () -> Unit
 ) {
-    val scale = engine.capabilities.baseScale.toInt()
-    val domainStr = when (engine.domain) {
-        io.reascale.app.data.EngineDomain.PHOTO -> "真人"
-        io.reascale.app.data.EngineDomain.ANIME -> "动漫"
-        io.reascale.app.data.EngineDomain.FACE -> "人脸"
-        io.reascale.app.data.EngineDomain.GENERAL -> "通用"
+    val scale = engine.capabilities.baseScale
+    val backend = engineBackend(engine) ?: "未知格式"
+    // 默认引擎卡片底色是 primaryContainer → 头像必须换一组对比色，避免同色叠同色
+    val avatarBg = if (isDefault) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val avatarFg = if (isDefault) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
     }
 
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = if (isDefault)
-                MaterialTheme.colorScheme.primaryContainer
-            else
-                MaterialTheme.colorScheme.surfaceContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    ReaScaleCard(
+        onClick = onClick,
+        containerColor = if (isDefault) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        }
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(Spacing.md),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.md)
         ) {
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(48.dp)
+                color = avatarBg,
+                // 设计系统没有独立的"头像"尺寸令牌，复用 48dp 触控档（视觉尺寸与原实现一致）
+                modifier = Modifier.size(Sizes.MinTouch)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        Icons.Outlined.AutoAwesome,
+                        Icons.Outlined.Memory,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(24.dp)
+                        tint = avatarFg,
+                        modifier = Modifier.size(Sizes.IconMedium)
                     )
                 }
             }
-            Spacer(Modifier.size(Spacing.md))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        engine.displayName,
+                        text = engine.displayName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    // 2026-08-04 修复 3：已配置角标（齿轮图标 + "已配置"文本）
-                    if (isConfigured) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    Icons.Outlined.Tune,
-                                    contentDescription = "已配置参数",
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Spacer(Modifier.size(2.dp))
-                                Text(
-                                    "已配置",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                        }
-                        Spacer(Modifier.size(Spacing.xs))
-                    }
                     if (isDefault) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.primary
-                        ) {
-                            Text(
-                                "默认",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+                        StatusPill(
+                            text = "默认",
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            icon = Icons.Outlined.Star
+                        )
                     }
                 }
                 Text(
-                    "${scale}× · $domainStr",
+                    text = "${scale}× · ${domainLabel(engine.domain)} · $backend",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (engine.note.isNotBlank()) {
                     Text(
-                        engine.note,
+                        text = engine.note,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(Modifier.height(Spacing.xs))
-                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                    // [FIX] 原来无条件 true：改为按 modelUri 判断是否 NCNN 原生模型
-                    // （内置 ncnn: 前缀 或 用户导入 .param 文件路径）
-                    val hasNcnn = engine.modelUri.startsWith("ncnn:") ||
-                        engine.modelUri.endsWith(".param", ignoreCase = true)
-                    if (hasNcnn) {
-                        AssistChip(
-                            onClick = {},
-                            label = { Text("NCNN 原生推理", style = MaterialTheme.typography.labelSmall) },
-                            leadingIcon = {
-                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
-                            },
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                labelColor = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                        )
-                    }
-                    if (engine.source == EngineSource.BUILTIN) {
-                        AssistChip(
-                            onClick = {},
-                            label = { Text("内置", style = MaterialTheme.typography.labelSmall) },
-                            leadingIcon = {
-                                Icon(Icons.Outlined.Star, contentDescription = null, modifier = Modifier.size(14.dp))
-                            }
+                Spacer(Modifier.height(Spacing.sm))
+                // 2026-08-04 修复 3：已配置角标 → 改为状态标签（语义化，不再手搓容器）
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    EngineTrustPill(engine)
+                    if (isConfigured) {
+                        StatusPill(
+                            text = "已配置",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            icon = Icons.Outlined.Tune
                         )
                     }
                 }
@@ -558,7 +627,14 @@ private fun EngineCard(
 }
 
 /**
- * 引擎详情/编辑底部弹层
+ * 引擎详情/编辑底部弹层。
+ *
+ * [DS 2026-12-05] 三处改动：
+ * 1. 去掉渐变 Banner（"渐变横幅"正是设计系统要收敛的重复手搓样式），
+ *    改为统一的"图标 + 名称 + 状态标签"头部；
+ * 2. 键值行统一走 [SettingsRow]（原 CapabilityRow 删除，信息逐行保留）；
+ * 3. 通道数 / 归一化均值 / 标准差 / 最大输入边长 / 推理后端这类技术参数
+ *    默认收进「高级设置」，上方给一句人话——功能一个没删，只是不再默认糊用户一脸。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -572,6 +648,8 @@ private fun EngineEditorSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     // [FIX] name 只是展示用（无改名输入框），直接用 engine.displayName，去掉冗余 state
+    // [DS 2026-12-05] 高级参数默认收起；切换引擎时重置（key = engine.id）
+    var advancedOpen by remember(engine.id) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -580,100 +658,132 @@ private fun EngineEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = Spacing.md)
+                // [DS 2026-12-05] 展开高级设置后内容可能超出一屏，原实现不可滚动 → 允许滚动
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = Spacing.lg)
         ) {
-            // 头部：渐变 Banner
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.fillMaxWidth()
+            // 头部：图标 + 名称 + 状态标签
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.md),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    MaterialTheme.colorScheme.tertiary
-                                )
-                            )
-                        )
-                        .padding(Spacing.md)
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(Sizes.MinTouch)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.2f),
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Outlined.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimary
-                                )
-                            }
-                        }
-                        Spacer(Modifier.size(Spacing.md))
-                        Column {
-                            Text(
-                                engine.displayName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                            Text(
-                                "${engine.capabilities.baseScale}× · ${engine.domain.name}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
-                            )
-                        }
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Outlined.Memory,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(Sizes.IconMedium)
+                        )
                     }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = engine.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${engine.capabilities.baseScale}× · ${domainLabel(engine.domain)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                EngineTrustPill(engine)
+            }
+
+            Spacer(Modifier.height(Spacing.md))
+            AppDivider()
+
+            // 常规信息（人话层）
+            InfoRow("模型源", if (engine.source == EngineSource.BUILTIN) "内置" else "用户导入")
+            InfoRow("基础放大", "${engine.capabilities.baseScale}×")
+            InfoRow("作用域", domainLabel(engine.domain))
+            if (engine.note.isNotBlank()) {
+                Column(modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm)) {
+                    Text(
+                        text = "备注",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = engine.note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
-            Spacer(Modifier.height(Spacing.md))
+            AppDivider()
 
-            // 能力详情
-            CapabilityRow("模型源", if (engine.source == EngineSource.BUILTIN) "内置" else "用户导入")
-            CapabilityRow("基础放大", "${engine.capabilities.baseScale}×")
-            CapabilityRow("作用域", engine.domain.name)
-            CapabilityRow("最大输入边长", "${engine.capabilities.maxInputEdge}px")
-            CapabilityRow("通道数", "${engine.capabilities.channels}")
-            CapabilityRow("归一化均值", "${engine.capabilities.mean}")
-            CapabilityRow("归一化标准差", "${engine.capabilities.std}")
-            if (engine.note.isNotBlank()) {
-                CapabilityRow("备注", engine.note)
+            // 高级设置：默认收起，先给一句人话
+            TextAction(
+                text = if (advancedOpen) "收起高级设置" else "高级设置",
+                onClick = { advancedOpen = !advancedOpen }
+            )
+            Text(
+                text = "进阶信息，通常无需修改",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = Spacing.md)
+            )
+            AnimatedVisibility(
+                visible = advancedOpen,
+                enter = expandVertically(
+                    animationSpec = tween(
+                        durationMillis = ReaScaleMotion.EXPAND_MS,
+                        easing = ReaScaleMotion.EaseStandard
+                    )
+                ),
+                exit = shrinkVertically(
+                    animationSpec = tween(
+                        durationMillis = ReaScaleMotion.EXPAND_MS,
+                        easing = ReaScaleMotion.EaseStandard
+                    )
+                )
+            ) {
+                Column {
+                    // 功能保留：原详情弹层的技术参数全部在这里，一个不少
+                    InfoRow("推理后端", engineBackend(engine) ?: "未知格式")
+                    InfoRow(
+                        "最大输入边长",
+                        engine.capabilities.maxInputEdge.let { if (it == 0) "不限" else "${it}px" }
+                    )
+                    InfoRow("通道数", "${engine.capabilities.channels}")
+                    InfoRow("归一化均值", "${engine.capabilities.mean}")
+                    InfoRow("归一化标准差", "${engine.capabilities.std}")
+                }
             }
 
-            Spacer(Modifier.height(Spacing.md))
+            AppDivider()
 
-            // 操作按钮
+            // 操作区：参数配置 / 设为默认 走 SettingsRow；
+            // 删除保持红色 TextButton（破坏性动作视觉上必须区别对待）
             // 参数配置（Phase B 2026-08-04）
-            TextButton(
+            SettingsRow(
+                title = "参数配置",
+                icon = Icons.Outlined.Tune,
                 onClick = {
                     onOpenConfig()
                     onDismiss()
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Outlined.Tune, contentDescription = null)
-                Spacer(Modifier.size(Spacing.sm))
-                Text("参数配置")
-            }
-            if (!isDefault) {
-                TextButton(
-                    onClick = onSetDefault,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Outlined.Star, contentDescription = null)
-                    Spacer(Modifier.size(Spacing.sm))
-                    Text("设为默认引擎")
                 }
+            )
+            if (!isDefault) {
+                SettingsRow(
+                    title = "设为默认引擎",
+                    icon = Icons.Outlined.Star,
+                    onClick = onSetDefault
+                )
             }
             if (engine.source == EngineSource.USER) {
+                Spacer(Modifier.height(Spacing.xs))
                 TextButton(
                     onClick = onDelete,
                     modifier = Modifier.fillMaxWidth()
@@ -691,23 +801,24 @@ private fun EngineEditorSheet(
     }
 }
 
+/**
+ * [DS 2026-12-05] 键值行：统一走 [SettingsRow]（替代原手搓 CapabilityRow）。
+ * 说明：原 `CapabilityRow` 是"裸 Row + SpaceBetween + 裸字号"，已删除；
+ * 它不是功能，所有键值仍逐行渲染，只是换了统一容器。
+ */
 @Composable
-private fun CapabilityRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = Spacing.xs),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium
-        )
-    }
+private fun InfoRow(label: String, value: String) {
+    SettingsRow(
+        title = label,
+        trailing = {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    )
 }
